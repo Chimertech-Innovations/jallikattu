@@ -7,18 +7,15 @@ import {
   Pause,
   Play,
   RotateCcw,
-  Save,
   ShieldAlert,
   Square,
   Wifi,
   WifiOff,
 } from "lucide-react";
 import {
-  AnalysisConfiguration,
   BullRecord,
   ChartsPayload,
   InteractionEvent,
-  OverlayPreferences,
   ProgressState,
   SessionDetailResponse,
   WinnerAnalysisResult,
@@ -28,7 +25,6 @@ import { useSessionProgressWs } from "@/hooks/useSessionProgressWs";
 import { useAppStore } from "@/stores/appStore";
 import { Badge, Button, Card, CardHeader, StatCard } from "@/components/ui";
 import { VideoPlayerPanel } from "@/components/VideoPlayerPanel";
-import { ArenaConfigEditor } from "@/components/ArenaConfigEditor";
 import { SessionCharts } from "@/components/SessionCharts";
 import { formatDuration, statusBadgeClass } from "@/utils/format";
 
@@ -37,7 +33,6 @@ export function AnalysisWorkspacePage() {
   const { seekRequest, clearSeekRequest } = useAppStore();
 
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
-  const [config, setConfig] = useState<AnalysisConfiguration | null>(null);
   const [bulls, setBulls] = useState<BullRecord[]>([]);
   const [events, setEvents] = useState<InteractionEvent[]>([]);
   const [holdingEvents, setHoldingEvents] = useState<InteractionEvent[]>([]);
@@ -46,9 +41,7 @@ export function AnalysisWorkspacePage() {
   const [charts, setCharts] = useState<ChartsPayload | null>(null);
   const [seekTimestamp, setSeekTimestamp] = useState<number | null>(null);
   const [playingClipId, setPlayingClipId] = useState<string | null>(null);
-  const [leftTab, setLeftTab] = useState<"controls" | "overlays" | "arena">("controls");
   const [error, setError] = useState<string | null>(null);
-  const [savingCfg, setSavingCfg] = useState(false);
 
   const isRunningOrPaused =
     detail?.metadata.status === "running" ||
@@ -78,7 +71,6 @@ export function AnalysisWorkspacePage() {
         sessionsApi.winners(sessionId).catch(() => []),
       ]);
       setDetail(det);
-      setConfig(det.configuration);
       setBulls(bullsResp);
       setEvents(evResp.items);
       setHoldingEvents(holdResp.items);
@@ -127,24 +119,10 @@ export function AnalysisWorkspacePage() {
   const meta = detail?.metadata;
   const summary = meta?.summary;
 
-  const handleSaveConfig = async () => {
-    if (!config) return;
-    setSavingCfg(true);
-    try {
-      const updated = await sessionsApi.updateConfiguration(sessionId, config);
-      setConfig(updated);
-    } catch (err) {
-      setError(extractErrorMessage(err));
-    } finally {
-      setSavingCfg(false);
-    }
-  };
-
   const handleJobAction = async (action: "start" | "pause" | "resume" | "cancel") => {
     try {
       setError(null);
-      if (action === "start" && config) {
-        await sessionsApi.updateConfiguration(sessionId, config);
+      if (action === "start") {
         await sessionsApi.start(sessionId);
       } else if (action === "pause") {
         await sessionsApi.pause(sessionId);
@@ -157,17 +135,6 @@ export function AnalysisWorkspacePage() {
     } catch (err) {
       setError(extractErrorMessage(err));
     }
-  };
-
-  const toggleOverlay = (key: keyof OverlayPreferences) => {
-    if (!config) return;
-    setConfig({
-      ...config,
-      overlays: {
-        ...config.overlays,
-        [key]: !config.overlays[key],
-      },
-    });
   };
 
   return (
@@ -283,215 +250,10 @@ export function AnalysisWorkspacePage() {
         </Card>
       )}
 
-      {/* Three-part Desktop Workspace */}
+      {/* Clean Two-Column Workspace: Video Player + Session Telemetry */}
       <div className="grid gap-5 xl:grid-cols-12">
-        {/* Left Panel: Detection, Model, Tracking, Arena, Overlays */}
-        <Card className="xl:col-span-3">
-          <div className="flex border-b border-slate-200 text-xs font-medium dark:border-slate-800">
-            {(
-              [
-                ["controls", "Controls"],
-                ["overlays", "Overlays"],
-                ["arena", "Arena"],
-              ] as const
-            ).map(([k, lbl]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setLeftTab(k)}
-                className={`flex-1 py-2.5 text-center transition-colors ${
-                  leftTab === k
-                    ? "border-b-2 border-emerald-600 text-emerald-700 dark:text-emerald-400"
-                    : "text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-                }`}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
-
-          {config && (
-            <div className="space-y-4 p-4 text-xs">
-              {leftTab === "controls" && (
-                <>
-                  <div>
-                    <label className="font-medium text-slate-600 dark:text-slate-300">
-                      Tracker
-                    </label>
-                    <select
-                      value={config.tracker}
-                      onChange={(e) =>
-                        setConfig({ ...config, tracker: e.target.value as "bytetrack" | "botsort" })
-                      }
-                      className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2.5 py-1.5 dark:border-slate-700"
-                    >
-                      <option value="bytetrack">ByteTrack</option>
-                      <option value="botsort">BoT-SORT</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="flex justify-between font-medium">
-                      <span>Object Confidence</span>
-                      <span>{config.object_conf.toFixed(2)}</span>
-                    </label>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={0.9}
-                      step={0.05}
-                      value={config.object_conf}
-                      onChange={(e) =>
-                        setConfig({ ...config, object_conf: Number(e.target.value) })
-                      }
-                      className="mt-1 w-full accent-emerald-600"
-                    />
-                  </div>
-                  <div>
-                    <label className="flex justify-between font-medium">
-                      <span>Pose Confidence</span>
-                      <span>{config.pose_conf.toFixed(2)}</span>
-                    </label>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={0.9}
-                      step={0.05}
-                      value={config.pose_conf}
-                      onChange={(e) =>
-                        setConfig({ ...config, pose_conf: Number(e.target.value) })
-                      }
-                      className="mt-1 w-full accent-emerald-600"
-                    />
-                  </div>
-                  <div>
-                    <label className="flex justify-between font-medium">
-                      <span>Anatomy Confidence</span>
-                      <span>{config.anatomy_conf.toFixed(2)}</span>
-                    </label>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={0.9}
-                      step={0.05}
-                      value={config.anatomy_conf}
-                      onChange={(e) =>
-                        setConfig({ ...config, anatomy_conf: Number(e.target.value) })
-                      }
-                      className="mt-1 w-full accent-emerald-600"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="font-medium">Inf FPS</label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={60}
-                        value={config.inference_fps}
-                        onChange={(e) =>
-                          setConfig({ ...config, inference_fps: Number(e.target.value) || 10 })
-                        }
-                        className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700"
-                      />
-                    </div>
-                    <div>
-                      <label className="font-medium">Resolution</label>
-                      <input
-                        type="number"
-                        min={320}
-                        max={1920}
-                        step={64}
-                        value={config.processing_resolution}
-                        onChange={(e) =>
-                          setConfig({
-                            ...config,
-                            processing_resolution: Number(e.target.value) || 960,
-                          })
-                        }
-                        className="mt-1 w-full rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700"
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {leftTab === "overlays" && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between pb-1">
-                    <span className="font-medium">Viewing Mode</span>
-                    <select
-                      value={config.overlays.mode}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          overlays: {
-                            ...config.overlays,
-                            mode: e.target.value as "simplified" | "detailed",
-                          },
-                        })
-                      }
-                      className="rounded border border-slate-300 bg-transparent px-2 py-1 dark:border-slate-700"
-                    >
-                      <option value="simplified">Simplified</option>
-                      <option value="detailed">Detailed Engineering</option>
-                    </select>
-                  </div>
-                  {(
-                    [
-                      ["show_bull_boxes", "Bull Bounding Boxes"],
-                      ["show_tamer_boxes", "Tamer Bounding Boxes"],
-                      ["show_bull_ids", "Bull IDs"],
-                      ["show_tamer_ids", "Tamer IDs"],
-                      ["show_skeleton", "Human Skeleton"],
-                      ["show_left_wrist", "Left Wrist (Cyan)"],
-                      ["show_right_wrist", "Right Wrist (Amber)"],
-                      ["show_hump", "Hump Detections"],
-                      ["show_horn", "Horn Detections"],
-                      ["show_tail", "Tail Detections"],
-                      ["show_hind_legs", "Hind-Leg Detections"],
-                      ["show_confidence", "Confidence Scores"],
-                      ["show_arena_boundaries", "Arena Boundaries"],
-                      ["show_counting_lines", "Entry / Exit Lines"],
-                      ["show_interactions", "Interaction Indicators"],
-                    ] as Array<[keyof OverlayPreferences, string]>
-                  ).map(([key, label]) => (
-                    <label key={key} className="flex items-center justify-between">
-                      <span>{label}</span>
-                      <input
-                        type="checkbox"
-                        checked={Boolean(config.overlays[key])}
-                        onChange={() => toggleOverlay(key)}
-                      />
-                    </label>
-                  ))}
-                </div>
-              )}
-
-              {leftTab === "arena" && meta && (
-                <ArenaConfigEditor
-                  thumbnailUrl={videosApi.thumbnailUrl(meta.video_id)}
-                  arena={config.arena}
-                  onChange={(arena) => setConfig({ ...config, arena })}
-                  compact
-                />
-              )}
-
-              <Button
-                variant="outline"
-                size="sm"
-                className="w-full"
-                onClick={handleSaveConfig}
-                disabled={savingCfg}
-              >
-                <Save className="h-3.5 w-3.5" />
-                {savingCfg ? "Saving..." : "Save Configuration"}
-              </Button>
-            </div>
-          )}
-        </Card>
-
-        {/* Centre Panel: Video Player */}
-        <Card className="p-4 xl:col-span-6">
+        {/* Main Panel: Video Player */}
+        <Card className="p-4 xl:col-span-8">
           {meta ? (
             <VideoPlayerPanel
               originalUrl={videosApi.streamUrl(meta.video_id)}
@@ -508,90 +270,88 @@ export function AnalysisWorkspacePage() {
           )}
         </Card>
 
-        {/* Right Panel: Live Frame & Session Statistics */}
-        <Card className="xl:col-span-3">
-          <CardHeader title="Frame & Tracking Stats" subtitle="Real observed telemetry" />
+        {/* Right Panel: Real Session & Tracking Telemetry */}
+        <Card className="xl:col-span-4">
+          <CardHeader title="Session Telemetry" subtitle="Observed detection & tracking metrics" />
           <div className="space-y-4 p-4 text-xs">
-            <div className="grid grid-cols-2 gap-2">
-              <div className="rounded-lg bg-slate-100 p-2.5 dark:bg-slate-800">
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="rounded-lg bg-slate-100 p-3 dark:bg-slate-800">
                 <div className="text-slate-500">Unique Bulls</div>
-                <div className="text-lg font-bold text-emerald-600">
+                <div className="text-xl font-bold text-emerald-600">
                   {activeProgress?.current_frame_stats?.unique_bulls_so_far ??
                     summary?.unique_bulls ??
                     0}
                 </div>
               </div>
-              <div className="rounded-lg bg-slate-100 p-2.5 dark:bg-slate-800">
+              <div className="rounded-lg bg-slate-100 p-3 dark:bg-slate-800">
                 <div className="text-slate-500">Unique Tamers</div>
-                <div className="text-lg font-bold text-blue-600">
+                <div className="text-xl font-bold text-blue-600">
                   {activeProgress?.current_frame_stats?.unique_tamers_so_far ??
                     summary?.unique_tamers ??
                     0}
                 </div>
               </div>
-              <div className="rounded-lg bg-slate-100 p-2.5 dark:bg-slate-800">
-                <div className="text-slate-500">Bull Entries</div>
-                <div className="text-lg font-bold">
-                  {activeProgress?.current_frame_stats?.bull_entries_so_far ??
-                    summary?.bull_entry_count ??
-                    0}
+              <div className="rounded-lg bg-slate-100 p-3 dark:bg-slate-800">
+                <div className="text-slate-500">Valid Holds</div>
+                <div className="text-xl font-bold text-emerald-600">
+                  {summary?.holding_actions ?? 0}
                 </div>
               </div>
-              <div className="rounded-lg bg-slate-100 p-2.5 dark:bg-slate-800">
-                <div className="text-slate-500">Safety Flags</div>
-                <div className="text-lg font-bold text-red-600">
-                  {summary?.safety_review_flags ?? 0}
+              <div className="rounded-lg bg-slate-100 p-3 dark:bg-slate-800">
+                <div className="text-slate-500">Foul / Safety Flags</div>
+                <div className="text-xl font-bold text-red-600">
+                  {foulEvents.length || (summary?.foul_detections ?? summary?.safety_review_flags ?? 0)}
                 </div>
               </div>
             </div>
 
-            <div>
-              <div className="mb-1.5 font-semibold text-slate-700 dark:text-slate-300">
-                Active Bull IDs
-              </div>
-              <div className="flex flex-wrap gap-1">
-                {(activeProgress?.active_bulls ?? []).length > 0 ? (
-                  activeProgress!.active_bulls.map((id) => (
+            {isRunningOrPaused && (activeProgress?.active_bulls?.length ?? 0) > 0 && (
+              <div>
+                <div className="mb-1.5 font-semibold text-slate-700 dark:text-slate-300">
+                  Active Bull IDs
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {activeProgress!.active_bulls.map((id) => (
                     <Badge
                       key={id}
                       className="border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                     >
                       {id}
                     </Badge>
-                  ))
-                ) : (
-                  <span className="text-slate-400">None in current frame</span>
-                )}
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
 
-            <div>
-              <div className="mb-1.5 font-semibold text-slate-700 dark:text-slate-300">
-                Active Tamer IDs
-              </div>
-              <div className="flex flex-wrap gap-1">
-                {(activeProgress?.active_tamers ?? []).length > 0 ? (
-                  activeProgress!.active_tamers.map((id) => (
-                    <Badge
-                      key={id}
-                      className="border-blue-500/30 bg-blue-500/15 text-blue-700 dark:text-blue-300"
+            {!isRunningOrPaused && bulls.length > 0 && (
+              <div>
+                <div className="mb-1.5 font-semibold text-slate-700 dark:text-slate-300">
+                  Tracked Bulls
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {bulls.map((b) => (
+                    <button
+                      key={b.bull_id}
+                      type="button"
+                      onClick={() => setSeekTimestamp(b.first_seen_seconds)}
                     >
-                      {id}
-                    </Badge>
-                  ))
-                ) : (
-                  <span className="text-slate-400">None in current frame</span>
-                )}
+                      <Badge className="border-emerald-500/30 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-300">
+                        {b.bull_id}
+                        {b.breed ? ` • ${b.breed}` : ""}
+                      </Badge>
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
 
             <div>
               <div className="mb-1.5 font-semibold text-slate-700 dark:text-slate-300">
                 Recent Interaction Events
               </div>
-              <div className="max-h-56 space-y-1.5 overflow-y-auto">
-                {(events.length > 0 ? events.slice(-6).reverse() : activeProgress?.recent_events || []).length > 0 ? (
-                  (events.length > 0 ? events.slice(-6).reverse() : activeProgress?.recent_events || []).map(
+              <div className="max-h-64 space-y-1.5 overflow-y-auto">
+                {(events.length > 0 ? events.slice(-8).reverse() : activeProgress?.recent_events || []).length > 0 ? (
+                  (events.length > 0 ? events.slice(-8).reverse() : activeProgress?.recent_events || []).map(
                     (ev: any, idx: number) => (
                       <button
                         key={ev.event_id || idx}
@@ -615,7 +375,7 @@ export function AnalysisWorkspacePage() {
                     )
                   )
                 ) : (
-                  <p className="text-slate-400">No interaction events yet.</p>
+                  <p className="text-slate-400">No interaction events detected yet.</p>
                 )}
               </div>
             </div>
@@ -628,13 +388,10 @@ export function AnalysisWorkspacePage() {
         <Card className="p-4">
           <div className="mb-3 flex items-center justify-between">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Detection Categories
+              Detection Summary
             </h3>
             <span className="text-xs text-slate-500">
-              Normal models active now • Custom Foul &amp; Horn models attachable in{" "}
-              <Link to="/settings" className="text-emerald-600 hover:underline">
-                Settings
-              </Link>
+              YOLOv8 • YOLOv8-Pose • RF-DETR Anatomy • DINOv2 Breed Classifier
             </span>
           </div>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -644,20 +401,24 @@ export function AnalysisWorkspacePage() {
                   1. Bull Detection
                 </span>
                 <Badge className="border-emerald-500/30 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                  Normal Model Active
+                  Tracked
                 </Badge>
               </div>
               <div className="mt-2 text-2xl font-bold">{summary.unique_bulls}</div>
-              <div className="text-[11px] text-slate-500">Unique bull(s) tracked</div>
+              <div className="text-[11px] text-slate-500">
+                {bulls.some((b) => b.breed)
+                  ? `Breeds: ${Array.from(new Set(bulls.map((b) => b.breed).filter(Boolean))).join(", ")}`
+                  : "Unique bull(s) tracked"}
+              </div>
             </div>
 
             <div className="rounded-lg border border-blue-500/30 bg-blue-500/5 p-3">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-blue-700 dark:text-blue-300">
-                  2. Tamer Holding Bull
+                  2. Valid Hump Holds
                 </span>
                 <Badge className="border-blue-500/30 bg-blue-500/15 text-blue-700 dark:text-blue-300">
-                  Normal Model Active
+                  Valid
                 </Badge>
               </div>
               <div className="mt-2 text-2xl font-bold">{summary.holding_actions ?? 0}</div>
@@ -666,55 +427,39 @@ export function AnalysisWorkspacePage() {
               </div>
             </div>
 
-            <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-amber-700 dark:text-amber-300">
-                  3. Foul Detection
-                </span>
-                <Badge
-                  className={
-                    summary.foul_available
-                      ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-700"
-                      : "border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                  }
-                >
-                  {summary.foul_available ? "Model Active" : "Attach Model Later"}
-                </Badge>
-              </div>
-              <div className="mt-2 text-2xl font-bold">
-                {summary.foul_available ? (summary.foul_detections ?? 0) : "Pending"}
-              </div>
-              <div className="text-[11px] text-slate-500">
-                {summary.foul_available
-                  ? "Horn / Tail / Hind-Leg fouls detected"
-                  : "Upload foul_model.pt or rfdetr .pth in Settings"}
-              </div>
-            </div>
-
             <div className="rounded-lg border border-red-500/30 bg-red-500/5 p-3">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-red-700 dark:text-red-300">
-                  4. Hump (Good) &amp; Horn/Tail/Leg Anatomy
+                  3. Invalid / Foul Holds
                 </span>
-                <Badge
-                  className={
-                    summary.anatomy_available
-                      ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-700"
-                      : "border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                  }
-                >
-                  {summary.anatomy_available ? "Model Active" : "Attach Model Later"}
+                <Badge className="border-red-500/30 bg-red-500/15 text-red-700 dark:text-red-300">
+                  Foul
                 </Badge>
               </div>
               <div className="mt-2 text-2xl font-bold">
-                {summary.anatomy_available
-                  ? `${summary.hump_contacts} Good / ${summary.horn_contacts + summary.tail_contacts + summary.hind_leg_contacts} Foul`
-                  : "Pending"}
+                {foulEvents.length || (summary.foul_detections ?? 0)}
               </div>
               <div className="text-[11px] text-slate-500">
-                {summary.anatomy_available
-                  ? `Hump ${summary.hump_contacts} • Horn ${summary.horn_contacts} • Tail ${summary.tail_contacts} • Legs ${summary.hind_leg_contacts}`
-                  : "Upload best.pt or rfdetr .pth in Settings"}
+                Horn, Tail &amp; Hind-Leg fouls detected
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/5 p-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-indigo-700 dark:text-indigo-300">
+                  4. Anatomy Contacts
+                </span>
+                <Badge className="border-indigo-500/30 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                  RF-DETR
+                </Badge>
+              </div>
+              <div className="mt-2 text-2xl font-bold">
+                {summary.hump_contacts} Valid /{" "}
+                {summary.horn_contacts + summary.tail_contacts + summary.hind_leg_contacts} Foul
+              </div>
+              <div className="text-[11px] text-slate-500">
+                Hump {summary.hump_contacts} • Horn {summary.horn_contacts} • Tail{" "}
+                {summary.tail_contacts} • Legs {summary.hind_leg_contacts}
               </div>
             </div>
           </div>
