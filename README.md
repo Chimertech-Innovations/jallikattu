@@ -1,3 +1,14 @@
+---
+title: Jallikattu
+emoji: 🐂
+colorFrom: green
+colorTo: red
+sdk: gradio
+sdk_version: 5.23.3
+app_file: app.py
+pinned: false
+---
+
 # Jallikattu AI — Intelligent Event Video Analytics Platform
 
 Full-stack AI video analytics platform for **Jallikattu** events built with **FastAPI**, **ONNX Runtime (CPU)**, **YOLOv8 / YOLOv8-Pose**, **RF-DETR**, **DINOv2-Small**, **ByteTrack / BoT-SORT**, **OpenCV / FFmpeg**, and **React + TypeScript + Tailwind CSS**.
