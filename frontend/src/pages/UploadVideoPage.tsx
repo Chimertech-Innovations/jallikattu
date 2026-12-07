@@ -1,11 +1,10 @@
 import React, { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { FileVideo, Play, Trash2, UploadCloud, X } from "lucide-react";
-import { AnalysisConfiguration, AnalysisPreset, VideoMetadata } from "@/types/api";
+import { AnalysisConfiguration, VideoMetadata } from "@/types/api";
 import { extractErrorMessage, sessionsApi, videosApi } from "@/services/apiClient";
 import { useAppStore } from "@/stores/appStore";
 import { Button, Card, CardHeader } from "@/components/ui";
-import { ArenaConfigEditor } from "@/components/ArenaConfigEditor";
 import { formatBytes, formatDuration } from "@/utils/format";
 
 export function UploadVideoPage() {
@@ -64,33 +63,6 @@ export function UploadVideoPage() {
     }
   };
 
-  const applyPreset = (preset: AnalysisPreset) => {
-    if (preset === "fast") {
-      setConfig((c) => ({
-        ...c,
-        preset,
-        inference_fps: 2,
-        processing_resolution: 416,
-        generate_annotated_video: false,
-      }));
-    } else if (preset === "detailed") {
-      setConfig((c) => ({
-        ...c,
-        preset,
-        inference_fps: 6,
-        processing_resolution: 640,
-        generate_annotated_video: true,
-      }));
-    } else {
-      setConfig((c) => ({
-        ...c,
-        preset,
-        inference_fps: 3,
-        processing_resolution: 480,
-      }));
-    }
-  };
-
   const handleStartAnalysis = async () => {
     if (!uploadedVideo) return;
     setStarting(true);
@@ -109,7 +81,7 @@ export function UploadVideoPage() {
     <div className="mx-auto max-w-5xl space-y-6">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-          Upload & Configure Jallikattu Video
+          Upload Jallikattu Video
         </h1>
         <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
           Stream short clips or multi-hour recordings directly to local disk (MP4, AVI, MOV, MKV,
@@ -238,112 +210,10 @@ export function UploadVideoPage() {
                 </div>
               </div>
             </div>
-          </Card>
-
-          <Card>
-            <CardHeader
-              title="Arena & Counting Region Configuration"
-              subtitle="Optional: draw arena ROI, directional bull entry/exit lines, spectator exclusions, and planar calibration"
-            />
-            <div className="p-5">
-              <ArenaConfigEditor
-                thumbnailUrl={videosApi.thumbnailUrl(uploadedVideo.video_id)}
-                arena={config.arena}
-                onChange={(arena) => setConfig((c) => ({ ...c, arena }))}
-              />
-            </div>
-          </Card>
-
-          <Card>
-            <CardHeader
-              title="Analysis Configuration"
-              subtitle="Select processing speed vs precision preset and tracker parameters"
-            />
-            <div className="grid gap-4 p-5 text-xs sm:grid-cols-2 lg:grid-cols-4">
-              <div>
-                <label className="font-medium text-slate-600 dark:text-slate-300">Preset</label>
-                <select
-                  value={config.preset}
-                  onChange={(e) => applyPreset(e.target.value as AnalysisPreset)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
-                >
-                  <option value="fast">Fast (416px ONNX + RF-DETR on contact — 20m video &le;5 min)</option>
-                  <option value="balanced">Balanced (480px, 3 FPS — moderate speed)</option>
-                  <option value="detailed">Detailed (640px, 6 FPS — higher detail)</option>
-                </select>
-              </div>
-              <div>
-                <label className="font-medium text-slate-600 dark:text-slate-300">Tracker</label>
-                <select
-                  value={config.tracker}
-                  onChange={(e) =>
-                    setConfig((c) => ({
-                      ...c,
-                      tracker: e.target.value as "bytetrack" | "botsort",
-                    }))
-                  }
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
-                >
-                  <option value="bytetrack">ByteTrack (Default)</option>
-                  <option value="botsort">BoT-SORT</option>
-                </select>
-              </div>
-              <div>
-                <label className="font-medium text-slate-600 dark:text-slate-300">
-                  Inference FPS
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={60}
-                  value={config.inference_fps}
-                  onChange={(e) =>
-                    setConfig((c) => ({ ...c, inference_fps: Number(e.target.value) || 10 }))
-                  }
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
-                />
-              </div>
-              <div>
-                <label className="font-medium text-slate-600 dark:text-slate-300">
-                  Compute Device
-                </label>
-                <select
-                  value={config.device}
-                  onChange={(e) =>
-                    setConfig((c) => ({
-                      ...c,
-                      device: e.target.value as "auto" | "cpu" | "cuda",
-                    }))
-                  }
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-800"
-                >
-                  <option value="auto">Auto (CUDA if available)</option>
-                  <option value="cuda">NVIDIA CUDA GPU</option>
-                  <option value="cpu">CPU</option>
-                </select>
-              </div>
-              <label className="flex items-center gap-2 sm:col-span-2">
-                <input
-                  type="checkbox"
-                  checked={config.generate_annotated_video}
-                  onChange={(e) =>
-                    setConfig((c) => ({ ...c, generate_annotated_video: e.target.checked }))
-                  }
-                />
-                <span>Generate annotated overlay MP4 video</span>
-              </label>
-              <label className="flex items-center gap-2 sm:col-span-2">
-                <input
-                  type="checkbox"
-                  checked={config.save_frame_detections}
-                  onChange={(e) =>
-                    setConfig((c) => ({ ...c, save_frame_detections: e.target.checked }))
-                  }
-                />
-                <span>Save per-frame JSONL detections (increases disk usage)</span>
-              </label>
-            </div>
-            <div className="flex justify-end border-t border-slate-100 px-5 py-4 dark:border-slate-800">
+            <div className="flex items-center justify-between border-t border-slate-100 px-5 py-4 dark:border-slate-800">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Ready for AI detection: bulls, tamers, valid hump holds, foul holds &amp; cattle breed classification.
+              </p>
               <Button size="lg" onClick={handleStartAnalysis} disabled={starting}>
                 <Play className="h-4 w-4" />
                 {starting ? "Starting Analysis..." : "Start Analysis"}
