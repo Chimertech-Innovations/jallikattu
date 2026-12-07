@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: jallikattu-ai-backend
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    plan: standard # 2 GB RAM minimum recommended for YOLOv8 + Pose + RF-DETR ONNX + DINOv2
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: CORS_ORIGINS
+        value: https://your-project.vercel.app
+      - key: STORAGE_DIR
+        value: /var/data/storage
+      - key: MODELS_DIR
+        value: /app/models
+      - key: DEFAULT_DEVICE
+        value: cpu
+    disk:
+      name: jallikattu-storage
+      mountPath: /var/data
+      sizeGB: 20

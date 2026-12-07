@@ -1,0 +1,14 @@
+{
+  "total_images": 47,
+  "pytorch_accuracy_percent": 78.72340425531915,
+  "onnx_accuracy_percent": 78.72340425531915,
+  "prediction_agreement_percent": 100.0,
+  "mismatches": 0,
+  "class_mapping": {
+    "0": "Other",
+    "1": "Bargur",
+    "2": "Kangayam",
+    "3": "Pulikulam",
+    "4": "Umblachery"
+  }
+}

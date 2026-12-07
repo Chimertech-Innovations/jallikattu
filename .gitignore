@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+
+# Local Runtime Storage & Logs
+storage/uploads/*
+storage/processed/*
+storage/thumbnails/*
+storage/sessions/*
+storage/reports/*
+storage/logs/*
+!storage/**/.gitkeep
+
+# Models (keep directory, ignore large raw PyTorch weights; ONNX weights tracked via Git LFS)
+models/*.pt
+models/*.pth
+models/custom/*.pt
+models/custom/*.pth
+
+# Env & IDE
+.env
+.vscode/
+.idea/
+*.log
