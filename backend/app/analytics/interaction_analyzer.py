@@ -42,6 +42,206 @@ def _bbox_vertical_overlap_frac(
     return ov_y / max(1.0, ty2 - ty1)
 
 
+FOUL_ANATOMY_REGIONS = {"bull_horn", "bull_tail", "bull_hind_legs"}
+MIN_FOUL_DURATION_SECONDS = 0.25
+MIN_FOUL_WRIST_CONF = 0.35
+MIN_FOUL_MOTION_LOCK_REJECT = 0.35
+MIN_FOUL_MOTION_LOCK_CONFIRM = 0.52
+
+
+def _is_natural_hanging_tail_overlap(
+    tail_bbox: Tuple[float, float, float, float],
+    bull_bbox: Tuple[float, float, float, float],
+    tamer_bbox: Tuple[float, float, float, float],
+    raw_wrist_dist_px: float,
+) -> bool:
+    """
+    Detect 2D parallax false positives where a bull's tail hangs straight down naturally
+    (tall narrow vertical box: width/height < 0.65) and a background runner or outstretched
+    hand in the air projects near the tail edge without actually pulling/deforming it.
+    """
+    tx1, ty1, tx2, ty2 = tail_bbox
+    tw = max(1.0, tx2 - tx1)
+    th = max(1.0, ty2 - ty1)
+    aspect_w_over_h = tw / th
+
+    # If the tail is visibly stretched/bent outward (aspect >= 0.65), it is NOT hanging naturally
+    if aspect_w_over_h >= 0.65:
+        return False
+
+    by1, by2 = bull_bbox[1], bull_bbox[3]
+    bh = max(1.0, by2 - by1)
+    tamer_y2 = tamer_bbox[3]
+
+    # Case 1: Person's feet are clearly behind the bull in 3D depth (higher up in 2D frame)
+    if tamer_y2 < by2 - 0.12 * bh:
+        return True
+
+    # Case 2: Tail hangs straight down naturally and wrist is outside the tail box (hovering in air)
+    if raw_wrist_dist_px > 2.0:
+        return True
+
+    return False
+
+
+def _compute_pair_motion_lock(
+    samples: List[Tuple[float, Tuple[float, float], Tuple[float, float], float]],
+    max_rel_speed_diag: float = 0.55,
+) -> Optional[float]:
+    """
+    Compute temporal motion-lock (0.0 = uncorrelated pass-by, 1.0 = locked together)
+    between the tamer's wrist and the bull's anatomical part across consecutive contact frames.
+    """
+    if len(samples) < 2:
+        return None
+    scores: List[float] = []
+    for prev, curr in zip(samples, samples[1:]):
+        dt = curr[0] - prev[0]
+        if dt <= 0.01:
+            continue
+        dw_x = curr[1][0] - prev[1][0]
+        dw_y = curr[1][1] - prev[1][1]
+        dp_x = curr[2][0] - prev[2][0]
+        dp_y = curr[2][1] - prev[2][1]
+        rel_disp = math.hypot(dw_x - dp_x, dw_y - dp_y)
+        rel_speed_diag = (rel_disp / dt) / max(1.0, curr[3])
+        lock = max(0.0, 1.0 - (rel_speed_diag / max(0.05, max_rel_speed_diag)))
+        scores.append(lock)
+    if not scores:
+        return None
+    return round(sum(scores) / len(scores), 3)
+
+
+def _tail_tip_box(
+    tail_bbox: Tuple[float, float, float, float],
+    bull_bbox: Tuple[float, float, float, float],
+    wrist_x: Optional[float] = None,
+) -> Tuple[float, float, float, float]:
+    """
+    Extend a detected bull_tail box along its outward pulling direction (toward the
+    pulling hand / away from bull center) to cover thin taut tail-tip hair.
+    """
+    tx1, ty1, tx2, ty2 = tail_bbox
+    bx1, by1, bx2, by2 = bull_bbox
+    tw = max(1.0, tx2 - tx1)
+    bw = max(1.0, bx2 - bx1)
+    tcx = (tx1 + tx2) / 2.0
+    bcx = (bx1 + bx2) / 2.0
+    ext_x = min(62.0, max(tw * 0.80, bw * 0.22))
+    ext_y = 14.0
+    extend_right = (wrist_x >= tcx) if wrist_x is not None else (tcx >= bcx)
+    if extend_right:
+        return (tx1, ty1 - ext_y, tx2 + ext_x, ty2 + ext_y)
+    return (tx1 - ext_x, ty1 - ext_y, tx2, ty2 + ext_y)
+
+
+def _arm_reaches_toward_box(
+    kpts: List[Dict[str, Any]],
+    wrist_side: str,
+    wx: float,
+    wy: float,
+    target_bbox: Tuple[float, float, float, float],
+) -> bool:
+    """True when the visible elbow is farther from target_bbox than the wrist (arm reaching/pulling)."""
+    elbow_idx = 7 if wrist_side == "left" else (8 if wrist_side == "right" else -1)
+    if elbow_idx < 0 or len(kpts) <= elbow_idx or not kpts[elbow_idx].get("visible"):
+        return False
+    if float(kpts[elbow_idx].get("conf", 0.0)) < 0.30:
+        return False
+    ex, ey = float(kpts[elbow_idx]["x"]), float(kpts[elbow_idx]["y"])
+    return _point_to_bbox_distance(wx, wy, target_bbox) + 4.0 < _point_to_bbox_distance(ex, ey, target_bbox)
+
+
+def _hand_grip_points(
+    kpts: List[Dict[str, Any]],
+    wrist_side: str,
+    wx: float,
+    wy: float,
+) -> List[Tuple[float, float]]:
+    """
+    Return [wrist_point] plus a projected palm/hand point slightly past the wrist
+    along the elbow->wrist forearm vector (COCO pose marks the wrist joint, not fingertips).
+    """
+    pts: List[Tuple[float, float]] = [(wx, wy)]
+    elbow_idx = 7 if wrist_side == "left" else (8 if wrist_side == "right" else -1)
+    if elbow_idx >= 0 and len(kpts) > elbow_idx and kpts[elbow_idx].get("visible"):
+        econf = float(kpts[elbow_idx].get("conf", 0.0))
+        if econf >= 0.30:
+            ex, ey = float(kpts[elbow_idx]["x"]), float(kpts[elbow_idx]["y"])
+            dx, dy = wx - ex, wy - ey
+            flen = math.hypot(dx, dy)
+            if flen >= 8.0:
+                ext = min(24.0, flen * 0.25)
+                pts.append((wx + (dx / flen) * ext, wy + (dy / flen) * ext))
+    return pts
+
+
+def _is_foreground_spectator(
+    bull_bbox: Tuple[float, float, float, float],
+    tamer_bbox: Tuple[float, float, float, float],
+    frame_h: int,
+    kpts: List[Dict[str, Any]],
+    bull_anats: Optional[List[Dict[str, Any]]] = None,
+) -> bool:
+    """
+    Reject foreground spectators standing closer to the camera (bottom edge of frame)
+    whose 2D bounding box overlaps the bull in depth without physically touching it.
+    Preserves full-body chasing tamers running beside/behind the bull (e.g. grabbing
+    a rear-view bull's tail while their feet touch the bottom of the frame).
+    """
+    bx1, by1, bx2, by2 = bull_bbox
+    tx1, ty1, tx2, ty2 = tamer_bbox
+    bh = max(1.0, by2 - by1)
+    bw = max(1.0, bx2 - bx1)
+    th = max(1.0, ty2 - ty1)
+    tw = max(1.0, tx2 - tx1)
+
+    # Horizontal overlap fraction of the person box over the bull box
+    ov_x = max(0.0, min(bx2, tx2) - max(bx1, tx1))
+    h_ov = ov_x / tw
+
+    # A person standing beside/behind the bull (minimal horizontal overlap with bull body)
+    # is a chasing tamer, not a foreground spectator standing directly in front of the bull.
+    if h_ov < 0.15:
+        return False
+
+    # Check if lower-body ankles (COCO 15, 16) are visible (full-body arena tamer vs waist-up crop)
+    has_visible_ankles = any(
+        len(kpts) > idx and kpts[idx].get("visible") and float(kpts[idx].get("conf", 0.0)) >= 0.35
+        for idx in (15, 16)
+    )
+
+    # Case 1: Waist-up / cropped spectator at the bottom edge of the camera frame standing in front of bull
+    if frame_h > 0 and ty2 >= frame_h * 0.92 and ty2 > by2 + 0.12 * bh and not has_visible_ankles:
+        return True
+
+    # Case 2: Person's ground plane is far below the bull's hooves while overlapping the bull in 2D depth
+    # without actively reaching wrists into the bull's upper body or gripping a stretched bull_tail
+    if ty2 > by2 + 0.28 * bh and th >= 0.75 * bh and h_ov >= 0.25:
+        has_active_grip = False
+        for idx, side in ((9, "left"), (10, "right")):
+            if len(kpts) > idx and kpts[idx].get("visible") and float(kpts[idx].get("conf", 0.0)) >= 0.45:
+                wx, wy = float(kpts[idx]["x"]), float(kpts[idx]["y"])
+                if bx1 + 0.12 * bw <= wx <= bx2 - 0.12 * bw and by1 <= wy <= by1 + 0.55 * bh:
+                    has_active_grip = True
+                    break
+                if has_visible_ankles and bull_anats:
+                    for anat in bull_anats:
+                        if anat.get("label") == "bull_tail":
+                            tip_box = _tail_tip_box(anat["bbox"], bull_bbox, wrist_x=wx)
+                            if _point_to_bbox_distance(wx, wy, tip_box) <= 24.0 and _arm_reaches_toward_box(
+                                kpts, side, wx, wy, anat["bbox"]
+                            ):
+                                has_active_grip = True
+                                break
+                    if has_active_grip:
+                        break
+        if not has_active_grip:
+            return True
+
+    return False
+
+
 def _is_bystander_above_bull(
     bull_bbox: Tuple[float, float, float, float],
     tamer_bbox: Tuple[float, float, float, float],
@@ -145,6 +345,10 @@ class ActiveTrackPair:
     screenshot_path: Optional[str] = None
     safety_flag: bool = False
     safety_reason: Optional[str] = None
+    motion_samples: List[Tuple[float, Tuple[float, float], Tuple[float, float], float]] = field(
+        default_factory=list
+    )
+    max_tail_aspect: float = 0.0
 
 
 class InteractionAnalyzer:
@@ -161,6 +365,8 @@ class InteractionAnalyzer:
         anatomy_available: bool,
         min_sustained_frames: int = 3,
         max_gap_frames: int = 3,
+        depth_estimator: Optional[Any] = None,
+        grip_classifier: Optional[Any] = None,
     ) -> None:
         self.session_id = session_id
         self.screenshots_dir = screenshots_dir
@@ -168,6 +374,8 @@ class InteractionAnalyzer:
         self.anatomy_available = anatomy_available
         self.min_sustained_frames = min_sustained_frames
         self.max_gap_frames = max_gap_frames
+        self.depth_estimator = depth_estimator
+        self.grip_classifier = grip_classifier
 
         self._event_seq = 1
         self._active: Dict[Tuple[str, str, str, str], ActiveTrackPair] = {}
@@ -276,6 +484,7 @@ class InteractionAnalyzer:
             if bid:
                 anat_by_bull.setdefault(bid, []).append(anat)
 
+        frame_h = int(frame.shape[0]) if frame is not None and hasattr(frame, "shape") else 0
         frame_observations: List[Dict[str, Any]] = []
         observed_keys = set()
 
@@ -284,7 +493,8 @@ class InteractionAnalyzer:
             b_bbox = bull["bbox"]
             b_diag = math.hypot(b_bbox[2] - b_bbox[0], b_bbox[3] - b_bbox[1])
             contact_thresh_px = max(18.0, b_diag * 0.09)
-            anat_thresh_px = max(14.0, b_diag * 0.035)
+            anat_thresh_px = max(12.0, b_diag * 0.028)
+            foul_anat_thresh_px = max(10.0, b_diag * 0.022)
             near_thresh_px = max(45.0, b_diag * 0.25)
             bull_anats = anat_by_bull.get(bid, [])
 
@@ -293,8 +503,18 @@ class InteractionAnalyzer:
                 t_bbox = tamer["bbox"]
                 kpts = tamer.get("keypoints") or []
 
-                # Quick spatial pre-filter: person bbox must be within near_thresh_px of bull bbox
-                if _bbox_distance(b_bbox, t_bbox) > near_thresh_px * 1.4:
+                # Spatial pre-filter: allow person near bull torso OR near any detected bull anatomy
+                # (e.g. a tamer standing behind the bull pulling a long stretched tail).
+                near_bull_torso = _bbox_distance(b_bbox, t_bbox) <= near_thresh_px * 1.4
+                near_bull_part = any(
+                    _bbox_distance(a["bbox"], t_bbox) <= max(45.0, b_diag * 0.12)
+                    for a in bull_anats
+                )
+                if not near_bull_torso and not near_bull_part:
+                    continue
+
+                # Reject foreground spectators standing at the bottom edge / closer depth plane
+                if _is_foreground_spectator(b_bbox, t_bbox, frame_h, kpts, bull_anats=bull_anats):
                     continue
 
                 pair_already_active = any(
@@ -392,18 +612,78 @@ class InteractionAnalyzer:
                     key = (bid, tid, wrist_side, "bull_hump")
 
                     # Check detected anatomical parts first if available (Hump=Good; Horn/Tail/HindLegs=Foul)
+                    grip_pts = _hand_grip_points(kpts, wrist_side, wx, wy)
                     matched_anat = None
                     best_anat_dist = float("inf")
                     for anat in bull_anats:
-                        d_anat = _point_to_bbox_distance(wx, wy, anat["bbox"])
+                        d_anat = min(
+                            _point_to_bbox_distance(px, py, anat["bbox"]) for px, py in grip_pts
+                        )
+                        is_foul_part = anat["label"] in FOUL_ANATOMY_REGIONS
+                        # Foul parts require tight wrist/palm grip inside/on bbox + solid wrist confidence.
+                        # For bull_tail, also allow outward tail-tip grip when the tamer's arm is actively
+                        # reaching/pulling toward the tail (covers thin taut tail-tip hair beyond RF-DETR box).
+                        if is_foul_part:
+                            if wconf < MIN_FOUL_WRIST_CONF:
+                                continue
+                            # Reject 2D parallax overlaps on a naturally hanging vertical tail
+                            # (e.g. background runner or hand hovering in air beside vertical tail)
+                            if anat["label"] == "bull_tail" and _is_natural_hanging_tail_overlap(
+                                anat["bbox"], b_bbox, t_bbox, d_anat
+                            ):
+                                continue
+                            if d_anat > foul_anat_thresh_px:
+                                if (
+                                    anat["label"] == "bull_tail"
+                                    and _arm_reaches_toward_box(kpts, wrist_side, wx, wy, anat["bbox"])
+                                ):
+                                    tip_box = _tail_tip_box(anat["bbox"], b_bbox, wrist_x=wx)
+                                    d_tip = min(
+                                        _point_to_bbox_distance(px, py, tip_box) for px, py in grip_pts
+                                    )
+                                    if d_tip <= foul_anat_thresh_px:
+                                        d_anat = d_tip
+                                    else:
+                                        continue
+                                else:
+                                    continue
+                        elif d_anat > anat_thresh_px:
+                            continue
                         if d_anat < best_anat_dist:
                             best_anat_dist = d_anat
                             matched_anat = anat
 
-                    if matched_anat is not None and best_anat_dist <= anat_thresh_px:
+                    if matched_anat is not None and matched_anat["label"] in FOUL_ANATOMY_REGIONS:
+                        # 3D Depth Anything V2 check: reject 2D parallax illusions where tamer & bull
+                        # are in different 3D depth planes (e.g. runner behind bull).
+                        if self.depth_estimator is not None and getattr(self.depth_estimator, "is_available", False):
+                            same_plane, _depth_diff = self.depth_estimator.is_same_depth_plane(
+                                frame, frame_index, t_bbox, b_bbox
+                            )
+                            if not same_plane:
+                                matched_anat = None
+                        # Optional trained DINOv2 5-class Grip Classifier verifier
+                        if (
+                            matched_anat is not None
+                            and self.grip_classifier is not None
+                            and getattr(self.grip_classifier, "is_available", False)
+                        ):
+                            grip_pred = self.grip_classifier.classify_interaction(frame, b_bbox, t_bbox)
+                            if grip_pred is not None and grip_pred[0] == "No_Contact" and grip_pred[1] >= 0.70:
+                                matched_anat = None
+
+                    if matched_anat is not None:
                         region = matched_anat["label"]
                         ab = matched_anat["bbox"]
-                        target_pt = ((ab[0] + ab[2]) / 2.0, (ab[1] + ab[3]) / 2.0)
+                        if region == "bull_tail":
+                            # Anchor motion-lock on the gripped tail tip (nearest point on box),
+                            # not the box center (which shifts as the tail stretches horizontally).
+                            target_pt = (
+                                max(ab[0], min(wx, ab[2])),
+                                max(ab[1], min(wy, ab[3])),
+                            )
+                        else:
+                            target_pt = ((ab[0] + ab[2]) / 2.0, (ab[1] + ab[3]) / 2.0)
                         ev_type = "possible_anatomical_contact"
                         conf = round((wconf + matched_anat["conf"] + tamer["conf"]) / 3.0, 3)
                         dist_px = best_anat_dist
@@ -466,6 +746,7 @@ class InteractionAnalyzer:
                         "bull_bbox": b_bbox,
                         "tamer_bbox": t_bbox,
                         "anatomy_bbox": anat_box_for_obs,
+                        "bull_diag": b_diag,
                     }
                     frame_observations.append(obs)
                     observed_keys.add(key)
@@ -511,6 +792,22 @@ class InteractionAnalyzer:
                     anatomy_bbox=obs.get("anatomy_bbox"),
                     anatomy_label=obs["anatomical_region"] if obs.get("anatomy_bbox") else None,
                 )
+                init_motion = (
+                    [
+                        (
+                            timestamp_seconds,
+                            obs["wrist_point"],
+                            obs["target_point"],
+                            float(obs.get("bull_diag", 200.0)),
+                        )
+                    ]
+                    if is_contact and obs.get("wrist_point") and obs.get("target_point")
+                    else []
+                )
+                init_tail_aspect = 0.0
+                if obs["anatomical_region"] == "bull_tail" and obs.get("anatomy_bbox") is not None:
+                    ab0 = obs["anatomy_bbox"]
+                    init_tail_aspect = (ab0[2] - ab0[0]) / max(1.0, ab0[3] - ab0[1])
                 pair = ActiveTrackPair(
                     event_id=eid,
                     bull_id=obs["bull_id"],
@@ -532,6 +829,8 @@ class InteractionAnalyzer:
                     screenshot_path=shot_path,
                     safety_flag=safety_flag,
                     safety_reason=safety_reason,
+                    motion_samples=init_motion,
+                    max_tail_aspect=init_tail_aspect,
                 )
                 self._active[key] = pair
             else:
@@ -577,6 +876,21 @@ class InteractionAnalyzer:
                             pair.distances_px.append(obs["distance_px"])
                             pair.contact_frames += 1
                             pair.last_contact_seconds = timestamp_seconds
+                            if obs.get("wrist_point") and obs.get("target_point"):
+                                pair.motion_samples.append(
+                                    (
+                                        timestamp_seconds,
+                                        obs["wrist_point"],
+                                        obs["target_point"],
+                                        float(obs.get("bull_diag", 200.0)),
+                                    )
+                                )
+                            if obs["anatomical_region"] == "bull_tail" and obs.get("anatomy_bbox") is not None:
+                                ab1 = obs["anatomy_bbox"]
+                                pair.max_tail_aspect = max(
+                                    pair.max_tail_aspect,
+                                    (ab1[2] - ab1[0]) / max(1.0, ab1[3] - ab1[1]),
+                                )
                         else:
                             # Do NOT extend contact duration with non-contact frames
                             pair.missed_frames += 1
@@ -649,12 +963,33 @@ class InteractionAnalyzer:
         return active_overlay_items, newly_finalized
 
     def _finalize_pair(self, pair: ActiveTrackPair) -> Optional[InteractionEvent]:
-        # Ignore 1-frame transient proximity noise unless it was a safety observation or uncertain overlap
+        # Ignore 1-frame transient proximity noise
         if (
             pair.event_type == "person_near_bull"
             and pair.observed_frames < 2
         ):
             return None
+
+        dur = max(0.0, round(pair.last_seconds - pair.start_seconds, 3))
+
+        # Foul holds (horn, tail, hind_legs) MUST be sustained across >= 2 contact frames
+        # and >= 0.30s, AND pass temporal motion-lock verification so 2D depth pass-bys
+        # never fire as confirmed fouls.
+        motion_lock = _compute_pair_motion_lock(pair.motion_samples)
+        is_borderline_foul = False
+        if pair.anatomical_region in FOUL_ANATOMY_REGIONS:
+            if pair.contact_frames < 2 or dur < MIN_FOUL_DURATION_SECONDS:
+                return None
+            # A visibly stretched/pulled horizontal tail (aspect >= 1.20) is direct geometric
+            # proof of tail pulling; only apply motion-lock rejection when deformation is absent.
+            tail_visibly_pulled = (
+                pair.anatomical_region == "bull_tail" and pair.max_tail_aspect >= 1.20
+            )
+            if not tail_visibly_pulled:
+                if motion_lock is not None and motion_lock < MIN_FOUL_MOTION_LOCK_REJECT:
+                    return None
+                if motion_lock is not None and motion_lock < MIN_FOUL_MOTION_LOCK_CONFIRM:
+                    is_borderline_foul = True
 
         # A single frame overlap must not automatically be treated as confirmed holding;
         # mark 1-frame contact observations as uncertain_interaction for human review.
@@ -664,8 +999,6 @@ class InteractionAnalyzer:
             "general_bull_contact",
         ):
             final_type = "uncertain_interaction"
-
-        dur = max(0.0, round(pair.last_seconds - pair.start_seconds, 3))
         avg_conf = round(sum(pair.confidences) / max(1, len(pair.confidences)), 3)
         min_dist_px = round(min(pair.distances_px), 2) if pair.distances_px else None
         dist_m = (
@@ -675,9 +1008,12 @@ class InteractionAnalyzer:
         )
         review_status = (
             "uncertain"
-            if final_type == "uncertain_interaction"
+            if (final_type == "uncertain_interaction" or is_borderline_foul)
             else "pending"
         )
+        safety_reason_final = pair.safety_reason
+        if is_borderline_foul and safety_reason_final and not safety_reason_final.startswith("PROVISIONAL"):
+            safety_reason_final = f"PROVISIONAL (Review 2D Overlap, lock={motion_lock:.2f}): {safety_reason_final}"
         if final_type == "sustained_apparent_contact":
             action_label = "bull_holding"
         elif final_type in ("possible_anatomical_contact", "general_bull_contact"):
@@ -703,7 +1039,7 @@ class InteractionAnalyzer:
             frame_index=pair.start_frame,
             end_frame_index=pair.last_frame,
             safety_review_flag=pair.safety_flag,
-            safety_reason=pair.safety_reason,
+            safety_reason=safety_reason_final,
             review_status=review_status,  # type: ignore[arg-type]
             screenshot_path=pair.screenshot_path,
             concurrent_count=pair.max_concurrent,
@@ -738,8 +1074,13 @@ class InteractionAnalyzer:
         """
         if not anatomies:
             return False
+        frame_h = int(frame.shape[0]) if frame is not None and hasattr(frame, "shape") else 0
+        if tamer_bbox is not None and _is_foreground_spectator(bull_bbox, tamer_bbox, frame_h, []):
+            return False
+
         b_diag = math.hypot(bull_bbox[2] - bull_bbox[0], bull_bbox[3] - bull_bbox[1])
-        anat_thresh_px = max(14.0, b_diag * 0.035)
+        anat_thresh_px = max(12.0, b_diag * 0.028)
+        foul_anat_thresh_px = max(6.0, b_diag * 0.015)
         matched_anat: Optional[Dict[str, Any]] = None
         best_dist = float("inf")
 
@@ -747,10 +1088,16 @@ class InteractionAnalyzer:
             wx, wy = wrist_point
             for anat in anatomies:
                 d = _point_to_bbox_distance(wx, wy, anat["bbox"])
+                is_foul_part = anat["label"] in FOUL_ANATOMY_REGIONS
+                if is_foul_part:
+                    if d > foul_anat_thresh_px or (ev.duration_seconds or 0.0) < MIN_FOUL_DURATION_SECONDS:
+                        continue
+                elif d > anat_thresh_px:
+                    continue
                 if d < best_dist:
                     best_dist = d
                     matched_anat = anat
-            if matched_anat is None or best_dist > anat_thresh_px:
+            if matched_anat is None:
                 # Tight radius protects against false fouls; allow wider hump check when torso/arm hugs hump
                 hump = next(
                     (

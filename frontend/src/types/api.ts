@@ -144,6 +144,27 @@ export interface SystemInfoResponse {
   active_job_session_id: string | null;
 }
 
+export interface PerformanceReport {
+  total_video_duration_seconds: number;
+  total_processing_time_seconds: number;
+  sampled_frames: number;
+  processing_fps: number;
+  avg_frame_latency_ms: number;
+  rtmdet_avg_ms: number;
+  rtmpose_avg_ms: number;
+  rfdetr_avg_ms: number;
+  object_detector_avg_ms: number;
+  total_pipeline_latency_ms: number;
+  execution_provider: string;
+  cpu_utilization_percent: number | null;
+  gpu_utilization_percent: number | null;
+  gpu_memory_mb: number | null;
+  models_active: Record<string, string>;
+  detection_quality: Record<string, unknown>;
+  foul_evaluation: Record<string, unknown>;
+  model_readiness: Record<string, unknown>;
+}
+
 export interface SessionSummary {
   unique_bulls: number;
   unique_tamers: number;
@@ -163,6 +184,7 @@ export interface SessionSummary {
   hind_leg_contacts: number;
   general_contacts: number;
   holding_actions?: number;
+  performance_report?: PerformanceReport | null;
   foul_detections?: number;
   possible_duplicate_bull_ids: Array<Record<string, unknown>>;
   possible_duplicate_tamer_ids: Array<Record<string, unknown>>;

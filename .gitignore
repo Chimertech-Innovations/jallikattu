@@ -20,13 +20,19 @@ storage/thumbnails/*
 storage/sessions/*
 storage/reports/*
 storage/logs/*
+storage/tmp/*
 !storage/**/.gitkeep
 
-# Models (keep directory, ignore large raw PyTorch weights; ONNX weights tracked via Git LFS)
+# Models (keep directory, ignore large raw PyTorch weights and local ONNX handover bundles)
 models/*.pt
 models/*.pth
 models/custom/*.pt
 models/custom/*.pth
+models/depth_anything_v2/
+models/rfdetr_v2d/
+models/rtmpose/
+models/rtmpose_handover/
+models/grip_classifier/
 
 # Env & IDE
 .env

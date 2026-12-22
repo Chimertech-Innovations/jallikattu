@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   AlertTriangle,
@@ -60,7 +60,7 @@ export function AnalysisWorkspacePage() {
       const [det, bullsResp, evResp, holdResp, foulResp, ch, winResp] = await Promise.all([
         sessionsApi.get(sessionId),
         sessionsApi.bulls(sessionId),
-        sessionsApi.events(sessionId, { page: 1, page_size: 200 }),
+        sessionsApi.events(sessionId, { page: 1, page_size: 2000 }),
         sessionsApi.events(sessionId, {
           foul_only: false,
           page: 1,
@@ -112,6 +112,142 @@ export function AnalysisWorkspacePage() {
     }, 8000);
     return () => window.clearInterval(timer);
   }, [sessionId, isRunningOrPaused]);
+
+  const groupedHolds = useMemo(() => {
+    const rawHolds = holdingEvents
+      .filter(
+        (e) =>
+          !["bull_horn", "bull_tail", "bull_hind_legs"].includes(
+            e.anatomical_region || ""
+          ) &&
+          (e.duration_seconds ?? 0) > 0 &&
+          (e.action_label === "bull_holding" ||
+            (e.anatomical_region === "bull_hump" &&
+              e.action_label !== "near_bull" &&
+              e.event_type !== "uncertain_interaction"))
+      )
+      .sort((a, b) => a.start_seconds - b.start_seconds);
+    const grouped: Array<{
+      event_id: string;
+      bull_id: string;
+      tamer_id: string;
+      wrists: string[];
+      regions: string[];
+      start_seconds: number;
+      end_seconds: number;
+      confidence: number;
+      screenshot_path: string | null;
+      evidence_clip_path: string | null;
+    }> = [];
+    for (const ev of rawHolds) {
+      const evEnd = ev.end_seconds ?? ev.start_seconds;
+      const reg = ev.anatomical_region || "general_body";
+      const existing = grouped.find(
+        (g) =>
+          g.bull_id === ev.bull_id &&
+          g.tamer_id === ev.tamer_id &&
+          ev.start_seconds <= g.end_seconds + 1.8 &&
+          evEnd >= g.start_seconds - 1.8
+      );
+      if (existing) {
+        if (!existing.wrists.includes(ev.wrist)) existing.wrists.push(ev.wrist);
+        if (!existing.regions.includes(reg)) existing.regions.push(reg);
+        if (reg === "bull_hump" && ev.screenshot_path) {
+          existing.screenshot_path = ev.screenshot_path;
+        }
+        if (
+          ev.evidence_clip_path &&
+          (!existing.evidence_clip_path || reg === "bull_hump")
+        ) {
+          existing.evidence_clip_path = ev.evidence_clip_path;
+        }
+        existing.start_seconds = Math.min(existing.start_seconds, ev.start_seconds);
+        existing.end_seconds = Math.max(existing.end_seconds, evEnd);
+        existing.confidence = Math.max(existing.confidence, ev.confidence ?? 0);
+      } else {
+        grouped.push({
+          event_id: ev.event_id,
+          bull_id: ev.bull_id,
+          tamer_id: ev.tamer_id,
+          wrists: [ev.wrist],
+          regions: [reg],
+          start_seconds: ev.start_seconds,
+          end_seconds: evEnd,
+          confidence: ev.confidence ?? 0,
+          screenshot_path: ev.screenshot_path,
+          evidence_clip_path: ev.evidence_clip_path ?? null,
+        });
+      }
+    }
+    return grouped;
+  }, [holdingEvents]);
+
+  const groupedFouls = useMemo(() => {
+    const sortedFouls = [...foulEvents].sort((a, b) => a.start_seconds - b.start_seconds);
+    const grouped: Array<{
+      event_id: string;
+      bull_id: string;
+      tamer_id: string;
+      region: string;
+      start_seconds: number;
+      end_seconds: number;
+      confidence: number;
+      safety_reason: string | null;
+      screenshot_path: string | null;
+      evidence_clip_path: string | null;
+    }> = [];
+    for (const ev of sortedFouls) {
+      const evEnd = ev.end_seconds ?? ev.start_seconds;
+      const reg = ev.anatomical_region || "bull_horn";
+      const existing = grouped.find(
+        (g) =>
+          g.bull_id === ev.bull_id &&
+          g.tamer_id === ev.tamer_id &&
+          g.region === reg &&
+          ev.start_seconds <= g.end_seconds + 1.5 &&
+          evEnd >= g.start_seconds - 1.5
+      );
+      if (existing) {
+        existing.start_seconds = Math.min(existing.start_seconds, ev.start_seconds);
+        existing.end_seconds = Math.max(existing.end_seconds, evEnd);
+        existing.confidence = Math.max(existing.confidence, ev.confidence ?? 0);
+        if (!existing.evidence_clip_path && ev.evidence_clip_path) {
+          existing.evidence_clip_path = ev.evidence_clip_path;
+        }
+      } else {
+        grouped.push({
+          event_id: ev.event_id,
+          bull_id: ev.bull_id,
+          tamer_id: ev.tamer_id,
+          region: reg,
+          start_seconds: ev.start_seconds,
+          end_seconds: evEnd,
+          confidence: ev.confidence ?? 0,
+          safety_reason: ev.safety_reason,
+          screenshot_path: ev.screenshot_path,
+          evidence_clip_path: ev.evidence_clip_path ?? null,
+        });
+      }
+    }
+    return grouped;
+  }, [foulEvents]);
+
+  const groupedHumpCount = useMemo(
+    () => groupedHolds.filter((g) => g.regions.includes("bull_hump")).length,
+    [groupedHolds]
+  );
+  const groupedHornCount = useMemo(
+    () => groupedFouls.filter((f) => f.region === "bull_horn").length,
+    [groupedFouls]
+  );
+  const groupedTailCount = useMemo(
+    () => groupedFouls.filter((f) => f.region === "bull_tail").length,
+    [groupedFouls]
+  );
+  const groupedLegCount = useMemo(
+    () => groupedFouls.filter((f) => f.region === "bull_hind_legs").length,
+    [groupedFouls]
+  );
 
   if (!sessionId) return null;
 
@@ -294,13 +430,13 @@ export function AnalysisWorkspacePage() {
               <div className="rounded-lg bg-slate-100 p-3 dark:bg-slate-800">
                 <div className="text-slate-500">Valid Holds</div>
                 <div className="text-xl font-bold text-emerald-600">
-                  {summary?.holding_actions ?? 0}
+                  {groupedHolds.length}
                 </div>
               </div>
               <div className="rounded-lg bg-slate-100 p-3 dark:bg-slate-800">
                 <div className="text-slate-500">Foul / Safety Flags</div>
                 <div className="text-xl font-bold text-red-600">
-                  {foulEvents.length || (summary?.foul_detections ?? summary?.safety_review_flags ?? 0)}
+                  {groupedFouls.length}
                 </div>
               </div>
             </div>
@@ -391,7 +527,7 @@ export function AnalysisWorkspacePage() {
               Detection Summary
             </h3>
             <span className="text-xs text-slate-500">
-              YOLOv8 • YOLOv8-Pose • RF-DETR Anatomy • DINOv2 Breed Classifier
+              RTMDet-Nano + RTMPose-M • RF-DETR Large V2D • DINOv2 Breed Classifier
             </span>
           </div>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -421,7 +557,7 @@ export function AnalysisWorkspacePage() {
                   Valid
                 </Badge>
               </div>
-              <div className="mt-2 text-2xl font-bold">{summary.holding_actions ?? 0}</div>
+              <div className="mt-2 text-2xl font-bold">{groupedHolds.length}</div>
               <div className="text-[11px] text-slate-500">
                 Sustained holding actions ({summary.total_interaction_duration_seconds.toFixed(1)}s)
               </div>
@@ -436,9 +572,7 @@ export function AnalysisWorkspacePage() {
                   Foul
                 </Badge>
               </div>
-              <div className="mt-2 text-2xl font-bold">
-                {foulEvents.length || (summary.foul_detections ?? 0)}
-              </div>
+              <div className="mt-2 text-2xl font-bold">{groupedFouls.length}</div>
               <div className="text-[11px] text-slate-500">
                 Horn, Tail &amp; Hind-Leg fouls detected
               </div>
@@ -454,12 +588,11 @@ export function AnalysisWorkspacePage() {
                 </Badge>
               </div>
               <div className="mt-2 text-2xl font-bold">
-                {summary.hump_contacts} Valid /{" "}
-                {summary.horn_contacts + summary.tail_contacts + summary.hind_leg_contacts} Foul
+                {groupedHumpCount} Valid / {groupedFouls.length} Foul
               </div>
               <div className="text-[11px] text-slate-500">
-                Hump {summary.hump_contacts} • Horn {summary.horn_contacts} • Tail{" "}
-                {summary.tail_contacts} • Legs {summary.hind_leg_contacts}
+                Hump {groupedHumpCount} • Horn {groupedHornCount} • Tail{" "}
+                {groupedTailCount} • Legs {groupedLegCount}
               </div>
             </div>
           </div>
@@ -471,7 +604,7 @@ export function AnalysisWorkspacePage() {
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-6">
           <StatCard
             label="Bull Holding Actions"
-            value={summary.holding_actions ?? 0}
+            value={groupedHolds.length}
             subtext="Sustained apparent holds"
             accent="emerald"
           />
@@ -539,7 +672,7 @@ export function AnalysisWorkspacePage() {
 
           <Card>
             <CardHeader
-              title="Detected Bull-Holding Actions — Hump Hold (Valid)"
+              title={`Detected Bull-Holding Actions — Hump Hold (Valid) (${groupedHolds.length})`}
               subtitle="Valid Hump Holds and sustained torso holds (excluding Horn, Tail, and Leg fouls)"
               action={
                 winners.length > 0 ? (
@@ -553,70 +686,7 @@ export function AnalysisWorkspacePage() {
             />
             <div className="grid gap-3 p-4 sm:grid-cols-2">
               {(() => {
-                const rawHolds = holdingEvents
-                  .filter(
-                    (e) =>
-                      !["bull_horn", "bull_tail", "bull_hind_legs"].includes(
-                        e.anatomical_region || ""
-                      ) &&
-                      ((e.action_label === "bull_holding" && (e.duration_seconds ?? 0) > 0) ||
-                        (e.anatomical_region === "bull_hump" && e.action_label !== "near_bull"))
-                  )
-                  .sort((a, b) => a.start_seconds - b.start_seconds);
-                const grouped: Array<{
-                  event_id: string;
-                  bull_id: string;
-                  tamer_id: string;
-                  wrists: string[];
-                  regions: string[];
-                  start_seconds: number;
-                  end_seconds: number;
-                  confidence: number;
-                  screenshot_path: string | null;
-                  evidence_clip_path: string | null;
-                }> = [];
-                for (const ev of rawHolds) {
-                  const evEnd = ev.end_seconds ?? ev.start_seconds;
-                  const reg = ev.anatomical_region || "general_body";
-                  const existing = grouped.find(
-                    (g) =>
-                      g.bull_id === ev.bull_id &&
-                      g.tamer_id === ev.tamer_id &&
-                      ev.start_seconds <= g.end_seconds + 1.8 &&
-                      evEnd >= g.start_seconds - 1.8
-                  );
-                  if (existing) {
-                    if (!existing.wrists.includes(ev.wrist)) existing.wrists.push(ev.wrist);
-                    if (!existing.regions.includes(reg)) existing.regions.push(reg);
-                    // Prefer Hump Hold annotated screenshot & longest clip
-                    if (reg === "bull_hump" && ev.screenshot_path) {
-                      existing.screenshot_path = ev.screenshot_path;
-                    }
-                    if (
-                      ev.evidence_clip_path &&
-                      (!existing.evidence_clip_path || reg === "bull_hump")
-                    ) {
-                      existing.evidence_clip_path = ev.evidence_clip_path;
-                    }
-                    existing.start_seconds = Math.min(existing.start_seconds, ev.start_seconds);
-                    existing.end_seconds = Math.max(existing.end_seconds, evEnd);
-                    existing.confidence = Math.max(existing.confidence, ev.confidence ?? 0);
-                  } else {
-                    grouped.push({
-                      event_id: ev.event_id,
-                      bull_id: ev.bull_id,
-                      tamer_id: ev.tamer_id,
-                      wrists: [ev.wrist],
-                      regions: [reg],
-                      start_seconds: ev.start_seconds,
-                      end_seconds: evEnd,
-                      confidence: ev.confidence ?? 0,
-                      screenshot_path: ev.screenshot_path,
-                      evidence_clip_path: ev.evidence_clip_path ?? null,
-                    });
-                  }
-                }
-                if (grouped.length === 0) {
+                if (groupedHolds.length === 0) {
                   return (
                     <p className="col-span-2 text-xs text-slate-500">
                       No valid Hump Hold actions detected in this session yet.
@@ -624,18 +694,17 @@ export function AnalysisWorkspacePage() {
                   );
                 }
                 const winnerByBull = new Map(winners.map((w) => [w.bull_id, w]));
-                const humpCount = grouped.filter((g) => g.regions.includes("bull_hump")).length;
                 return (
                   <>
                     <div className="col-span-full flex flex-wrap items-center gap-2 text-xs">
                       <Badge className="border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                        Hump Hold (Valid): {humpCount}
+                        Hump Hold (Valid): {groupedHumpCount}
                       </Badge>
                       <Badge className="border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                        Body Hold (Verify Hump): {grouped.length - humpCount}
+                        Body Hold (Verify Hump): {groupedHolds.length - groupedHumpCount}
                       </Badge>
                     </div>
-                    {grouped.map((g) => {
+                    {groupedHolds.map((g) => {
                       const shot = sessionsApi.assetUrl(sessionId, g.screenshot_path);
                       const clipUrl = sessionsApi.clipUrl(sessionId, g.evidence_clip_path);
                       const isPlayingClip = Boolean(
@@ -752,10 +821,10 @@ export function AnalysisWorkspacePage() {
       )}
 
       {/* Separate Dedicated Section: Invalid / Foul Holds Separated by Category (Horn, Tail, Leg) */}
-      {(meta?.status === "completed" || foulEvents.length > 0) && (
+      {(meta?.status === "completed" || groupedFouls.length > 0) && (
         <Card className="border-red-200 dark:border-red-900/50">
           <CardHeader
-            title={`Invalid / Foul Holds (${foulEvents.length})`}
+            title={`Invalid / Foul Holds (${groupedFouls.length})`}
             subtitle="Separated foul categories detected by RF-DETR: Horn Hold (Invalid), Tail Hold (Invalid), and Leg Hold (Invalid)"
             action={
               <Badge className="border-red-500/40 bg-red-500/15 text-red-700 dark:text-red-300">
@@ -765,55 +834,6 @@ export function AnalysisWorkspacePage() {
           />
           <div className="space-y-5 p-4">
             {(() => {
-              const sortedFouls = [...foulEvents].sort(
-                (a, b) => a.start_seconds - b.start_seconds
-              );
-              const groupedFouls: Array<{
-                event_id: string;
-                bull_id: string;
-                tamer_id: string;
-                region: string;
-                start_seconds: number;
-                end_seconds: number;
-                confidence: number;
-                safety_reason: string | null;
-                screenshot_path: string | null;
-                evidence_clip_path: string | null;
-              }> = [];
-              for (const ev of sortedFouls) {
-                const evEnd = ev.end_seconds ?? ev.start_seconds;
-                const reg = ev.anatomical_region || "bull_horn";
-                const existing = groupedFouls.find(
-                  (g) =>
-                    g.bull_id === ev.bull_id &&
-                    g.tamer_id === ev.tamer_id &&
-                    g.region === reg &&
-                    ev.start_seconds <= g.end_seconds + 1.5 &&
-                    evEnd >= g.start_seconds - 1.5
-                );
-                if (existing) {
-                  existing.start_seconds = Math.min(existing.start_seconds, ev.start_seconds);
-                  existing.end_seconds = Math.max(existing.end_seconds, evEnd);
-                  existing.confidence = Math.max(existing.confidence, ev.confidence ?? 0);
-                  if (!existing.evidence_clip_path && ev.evidence_clip_path) {
-                    existing.evidence_clip_path = ev.evidence_clip_path;
-                  }
-                } else {
-                  groupedFouls.push({
-                    event_id: ev.event_id,
-                    bull_id: ev.bull_id,
-                    tamer_id: ev.tamer_id,
-                    region: reg,
-                    start_seconds: ev.start_seconds,
-                    end_seconds: evEnd,
-                    confidence: ev.confidence ?? 0,
-                    safety_reason: ev.safety_reason,
-                    screenshot_path: ev.screenshot_path,
-                    evidence_clip_path: ev.evidence_clip_path ?? null,
-                  });
-                }
-              }
-
               const categories: Array<{
                 region: string;
                 title: string;
@@ -945,6 +965,92 @@ export function AnalysisWorkspacePage() {
 
       {/* Below Video: Charts & Timelines */}
       <SessionCharts charts={charts} />
+
+      {/* Performance & Latency Report */}
+      {summary?.performance_report && (
+        <Card className="p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Performance &amp; Inference Latency Report
+              </h3>
+              <p className="text-xs text-slate-500">
+                Measured per-model ONNX Runtime telemetry ({summary.performance_report.execution_provider})
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {Object.entries(summary.performance_report.models_active || {}).map(([k, v]) => (
+                <Badge
+                  key={k}
+                  className="border-slate-300 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                >
+                  {v}
+                </Badge>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <StatCard
+              label="Video Duration"
+              value={`${summary.performance_report.total_video_duration_seconds.toFixed(1)}s`}
+              subtext={`${summary.performance_report.sampled_frames} sampled frames`}
+            />
+            <StatCard
+              label="Total Processing Time"
+              value={`${summary.performance_report.total_processing_time_seconds.toFixed(1)}s`}
+              subtext={`${summary.performance_report.processing_fps} effective FPS`}
+              accent="emerald"
+            />
+            <StatCard
+              label="Avg Frame Latency"
+              value={`${summary.performance_report.avg_frame_latency_ms.toFixed(1)} ms`}
+              subtext={`Pipeline sum: ${summary.performance_report.total_pipeline_latency_ms.toFixed(1)} ms`}
+              accent="blue"
+            />
+            <StatCard
+              label="RTMPose-M / RTMDet"
+              value={`${summary.performance_report.rtmpose_avg_ms.toFixed(1)} ms`}
+              subtext={`RTMDet: ${summary.performance_report.rtmdet_avg_ms.toFixed(1)} ms`}
+            />
+            <StatCard
+              label="RF-DETR Large V2D"
+              value={`${summary.performance_report.rfdetr_avg_ms.toFixed(1)} ms`}
+              subtext="896px ONNX bull anatomy"
+              accent="amber"
+            />
+            <StatCard
+              label="CPU / GPU Utilization"
+              value={
+                summary.performance_report.cpu_utilization_percent != null
+                  ? `${summary.performance_report.cpu_utilization_percent}% CPU`
+                  : summary.performance_report.execution_provider
+              }
+              subtext={
+                summary.performance_report.gpu_memory_mb != null
+                  ? `GPU Mem: ${summary.performance_report.gpu_memory_mb} MB`
+                  : "CPUExecutionProvider"
+              }
+            />
+            <StatCard
+              label="Keypoints / Anatomy"
+              value={`${Number((summary.performance_report.detection_quality as any)?.visible_wrists_total ?? 0)} wrists`}
+              subtext={`${Number((summary.performance_report.detection_quality as any)?.anatomy_part_detections_total ?? 0)} bull part detections`}
+            />
+            <StatCard
+              label="Foul Precision / Recall"
+              value={
+                (summary.performance_report.foul_evaluation as any)?.precision != null
+                  ? `${(Number((summary.performance_report.foul_evaluation as any).precision) * 100).toFixed(1)}% / ${(Number((summary.performance_report.foul_evaluation as any).recall) * 100).toFixed(1)}%`
+                  : "GT Labels Required"
+              }
+              subtext={String(
+                (summary.performance_report.foul_evaluation as any)?.status || "ground_truth_required"
+              )}
+            />
+          </div>
+        </Card>
+      )}
     </div>
   );
 }

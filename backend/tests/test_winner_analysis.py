@@ -772,3 +772,126 @@ def test_dinov2_breed_classifier_loads_and_predicts_real_crop(client):
     assert breed_name in {"Other", "Bargur", "Kangayam", "Pulikulam", "Umblachery"}
     assert conf is not None and 0.0 <= conf <= 1.0
     assert abs(sum(probs.values()) - 1.0) <= 0.02
+
+
+def test_false_positive_guards_foreground_single_frame_tail_and_rfdetr_thresholds(tmp_path):
+    """Verify foreground spectators, 1-frame 0.00s fouls, outstretched air hands, and class thresholds."""
+    import numpy as np
+    from app.analytics.arena_analyzer import ArenaAnalyzer
+    from app.analytics.interaction_analyzer import InteractionAnalyzer
+    from app.inference.anatomy_detector import RFDETR_CLASS_THRESHOLDS
+    from app.schemas.models import ArenaConfiguration
+
+    assert RFDETR_CLASS_THRESHOLDS == {
+        "bull_hind_legs": 0.40,
+        "bull_horn": 0.35,
+        "bull_hump": 0.40,
+        "bull_tail": 0.35,
+    }
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    arena = ArenaAnalyzer(ArenaConfiguration(), 1280, 720)
+    ia = InteractionAnalyzer("S-FP-GUARD", tmp_path / "shots", arena, anatomy_available=True, min_sustained_frames=2)
+
+    bulls = [{"bull_id": "B-0001", "bbox": [450.0, 260.0, 780.0, 520.0], "conf": 0.92}]
+    anatomies = [
+        {"label": "bull_hump", "raw_class_name": "bull_hump", "conf": 0.85, "bbox": [520.0, 265.0, 650.0, 360.0], "bull_id": "B-0001"},
+        {"label": "bull_horn", "raw_class_name": "bull_horn", "conf": 0.82, "bbox": [720.0, 270.0, 780.0, 330.0], "bull_id": "B-0001"},
+        {"label": "bull_tail", "raw_class_name": "bull_tail", "conf": 0.80, "bbox": [450.0, 340.0, 485.0, 480.0], "bull_id": "B-0001"},
+        {"label": "bull_hind_legs", "raw_class_name": "bull_hind_legs", "conf": 0.84, "bbox": [470.0, 420.0, 560.0, 520.0], "bull_id": "B-0001"},
+    ]
+
+    fg_spectator = {
+        "tamer_id": "T-FG",
+        "bbox": [480.0, 310.0, 640.0, 715.0],
+        "conf": 0.88,
+        "keypoints": [],
+    }
+    air_kpts = [{"index": i, "name": f"kp{i}", "x": 0.0, "y": 0.0, "conf": 0.0, "visible": False} for i in range(17)]
+    air_kpts[9] = {"index": 9, "name": "left_wrist", "x": 432.0, "y": 400.0, "conf": 0.85, "visible": True}
+    air_tamer = {
+        "tamer_id": "T-AIR",
+        "bbox": [350.0, 290.0, 445.0, 520.0],
+        "conf": 0.86,
+        "keypoints": air_kpts,
+    }
+    horn_kpts = [{"index": i, "name": f"kp{i}", "x": 0.0, "y": 0.0, "conf": 0.0, "visible": False} for i in range(17)]
+    horn_kpts[10] = {"index": 10, "name": "right_wrist", "x": 750.0, "y": 300.0, "conf": 0.88, "visible": True}
+    one_frame_tamer = {
+        "tamer_id": "T-ONEFRAME",
+        "bbox": [740.0, 270.0, 860.0, 515.0],
+        "conf": 0.85,
+        "keypoints": horn_kpts,
+    }
+
+    # Full-body chasing tamer at bottom-right grabbing rear-view bull tail (must NOT be rejected)
+    chase_kpts = [{"index": i, "name": f"kp{i}", "x": 0.0, "y": 0.0, "conf": 0.0, "visible": False} for i in range(17)]
+    chase_kpts[9] = {"index": 9, "name": "left_wrist", "x": 465.0, "y": 410.0, "conf": 0.85, "visible": True}
+    chase_kpts[15] = {"index": 15, "name": "left_ankle", "x": 380.0, "y": 700.0, "conf": 0.80, "visible": True}
+    chase_tamer = {
+        "tamer_id": "T-CHASE-TAIL",
+        "bbox": [310.0, 320.0, 445.0, 712.0],
+        "conf": 0.88,
+        "keypoints": chase_kpts,
+    }
+
+    for i in range(4):
+        tamers = [fg_spectator, air_tamer, chase_tamer] + ([one_frame_tamer] if i == 0 else [])
+        ia.step(frame, i * 10, i * 0.35, bulls, tamers, anatomies)
+    ia.flush_all()
+
+    evs = ia.completed_events
+    assert not any(e.tamer_id == "T-FG" for e in evs), "Foreground spectator must be rejected"
+    assert not any(e.tamer_id == "T-ONEFRAME" for e in evs), "Single-frame 0.00s horn overlap must not fire foul"
+    assert not any(
+        e.tamer_id == "T-AIR" and e.anatomical_region == "bull_tail" for e in evs
+    ), "Outstretched hand in mid-air behind tail must not fire tail foul"
+    assert any(
+        e.tamer_id == "T-CHASE-TAIL" and e.anatomical_region == "bull_tail" and e.safety_review_flag
+        for e in evs
+    ), "Full-body chasing tamer grabbing tail at bottom of frame must be detected as a tail foul"
+
+
+def test_tail_pull_angle_background_depth_and_motion_lock(tmp_path):
+    """Verify background runner near vertical hanging tail & unlocked pass-by are rejected, while pulled motion-locked tail passes."""
+    import numpy as np
+    from app.analytics.arena_analyzer import ArenaAnalyzer
+    from app.analytics.interaction_analyzer import InteractionAnalyzer
+    from app.schemas.models import ArenaConfiguration
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    arena = ArenaAnalyzer(ArenaConfiguration(), 1280, 720)
+    ia = InteractionAnalyzer("S-TAIL-DEPTH", tmp_path / "shots", arena, anatomy_available=True, min_sustained_frames=2)
+
+    # 1) Background runner (T-BG-17) behind bull with naturally hanging vertical tail (35x130, aspect=0.27 < 0.65)
+    for i in range(4):
+        bulls = [{"bull_id": "B-0001", "bbox": [480.0 + i * 20, 260.0, 810.0 + i * 20, 540.0], "conf": 0.92}]
+        vertical_tail = [
+            {"label": "bull_tail", "raw_class_name": "bull_tail", "conf": 0.85, "bbox": [465.0 + i * 20, 330.0, 500.0 + i * 20, 460.0], "bull_id": "B-0001"}
+        ]
+        bg_kpts = [{"index": k, "name": f"kp{k}", "x": 0.0, "y": 0.0, "conf": 0.0, "visible": False} for k in range(17)]
+        bg_kpts[9] = {"index": 9, "name": "left_wrist", "x": 462.0 + i * 20, "y": 390.0, "conf": 0.85, "visible": True}
+        # Feet at y2=450, clearly above bull hooves y2=540 (background plane!)
+        bg_runner = {"tamer_id": "T-BG-17", "bbox": [370.0 + i * 20, 210.0, 470.0 + i * 20, 450.0], "conf": 0.85, "keypoints": bg_kpts}
+        ia.step(frame, i * 8, i * 0.30, bulls, [bg_runner], vertical_tail)
+    ia.flush_all()
+    assert not any(
+        e.tamer_id == "T-BG-17" and e.anatomical_region == "bull_tail" for e in ia.completed_events
+    ), "Background runner near naturally hanging vertical tail must NOT fire tail foul"
+
+    # 2) Real stretched/pulled tail (110x70, aspect=1.57 >= 0.65) with motion-locked wrist
+    ia2 = InteractionAnalyzer("S-TAIL-REAL", tmp_path / "shots2", arena, anatomy_available=True, min_sustained_frames=2)
+    for i in range(4):
+        dx = i * 25.0
+        bulls = [{"bull_id": "B-0001", "bbox": [480.0 + dx, 260.0, 810.0 + dx, 540.0], "conf": 0.92}]
+        stretched_tail = [
+            {"label": "bull_tail", "raw_class_name": "bull_tail", "conf": 0.86, "bbox": [380.0 + dx, 350.0, 490.0 + dx, 420.0], "bull_id": "B-0001"}
+        ]
+        real_kpts = [{"index": k, "name": f"kp{k}", "x": 0.0, "y": 0.0, "conf": 0.0, "visible": False} for k in range(17)]
+        real_kpts[7] = {"index": 7, "name": "left_elbow", "x": 340.0 + dx, "y": 385.0, "conf": 0.85, "visible": True}
+        real_kpts[9] = {"index": 9, "name": "left_wrist", "x": 385.0 + dx, "y": 385.0, "conf": 0.88, "visible": True}
+        real_puller = {"tamer_id": "T-REAL-PULL", "bbox": [270.0 + dx, 290.0, 395.0 + dx, 545.0], "conf": 0.88, "keypoints": real_kpts}
+        ia2.step(frame, i * 8, i * 0.30, bulls, [real_puller], stretched_tail)
+    ia2.flush_all()
+    real_fouls = [e for e in ia2.completed_events if e.tamer_id == "T-REAL-PULL" and e.anatomical_region == "bull_tail"]
+    assert real_fouls and real_fouls[0].safety_review_flag is True and real_fouls[0].review_status == "pending"

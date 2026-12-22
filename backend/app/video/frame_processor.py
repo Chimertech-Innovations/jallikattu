@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 
+from app.analytics.action_recognizer import TemporalActionRecognizer, evaluate_foul_predictions
 from app.analytics.arena_analyzer import ArenaAnalyzer
 from app.analytics.event_counter import build_session_analytics
 from app.analytics.interaction_analyzer import (
@@ -24,6 +25,8 @@ from app.analytics.winner_analyzer import (
 )
 from app.config import settings
 from app.inference.anatomy_detector import AnatomyDetector, associate_anatomy_to_bulls
+from app.inference.depth_estimator import DepthEstimator
+from app.inference.grip_classifier import GripClassifier
 from app.inference.model_manager import ModelManager
 from app.inference.object_detector import ObjectDetection, ObjectDetector
 from app.inference.pose_detector import PoseDetector, compute_iou, match_pose_to_bbox
@@ -32,6 +35,7 @@ from app.schemas.models import (
     AnalysisConfiguration,
     FrameDetectionRecord,
     InteractionEvent,
+    PerformanceReport,
     ProgressState,
     SessionMetadata,
     VideoMetadata,
@@ -75,11 +79,11 @@ def resolve_preset_params(config: AnalysisConfiguration) -> Dict[str, Any]:
 
 
 def _any_person_near_bull(bull_dets, person_dets, frame_w: int, frame_h: int) -> bool:
-    """Quick spatial check so pose estimation is skipped unless a person is close to a bull."""
+    """Quick spatial check so pose/anatomy triggers for nearby tamers including stretched tail pulls."""
     if not bull_dets or not person_dets:
         return False
     diag = math.hypot(frame_w, frame_h)
-    max_gap = max(35.0, diag * 0.045)
+    max_gap = max(60.0, diag * 0.14)
     for b in bull_dets:
         bx1, by1, bx2, by2 = b.bbox
         for p in person_dets:
@@ -163,6 +167,74 @@ def _rescue_active_bull_quadrupeds(
                 ObjectDetection("bull", best_q.class_id, best_q.class_name, best_q.conf, best_q.bbox)
             )
     return out
+
+
+def _rescue_bull_from_anatomy(
+    anat_dets: List[Any],
+    bull_tracker: BullTracker,
+    ts: float,
+    fw: int,
+    fh: int,
+) -> List[ObjectDetection]:
+    """Reconstruct a dropped rear-view bull box from RF-DETR's own bull body parts.
+
+    When COCO YOLOv8n briefly loses a bull running straight away from the camera,
+    RF-DETR-Large still detects bull_tail / bull_hind_legs / bull_hump / bull_horn.
+    Synthesizing the bull box from those parts (anchored to the recently tracked bull
+    size when only 1 part is visible) keeps BullTracker and InteractionAnalyzer active.
+    """
+    bull_parts = [
+        a
+        for a in anat_dets
+        if getattr(a, "label", "") in ("bull_hump", "bull_horn", "bull_hind_legs", "bull_tail")
+    ]
+    if not bull_parts:
+        return []
+
+    recent_bulls = [
+        b for b in bull_tracker.registry.values() if 0.0 < (ts - b.last_seen_seconds) <= 1.5
+    ]
+    if not recent_bulls and len(bull_parts) < 2:
+        return []
+
+    ux1 = min(float(a.bbox[0]) for a in bull_parts)
+    uy1 = min(float(a.bbox[1]) for a in bull_parts)
+    ux2 = max(float(a.bbox[2]) for a in bull_parts)
+    uy2 = max(float(a.bbox[3]) for a in bull_parts)
+    uw, uh = max(1.0, ux2 - ux1), max(1.0, uy2 - uy1)
+
+    # Pad union box slightly so torso around detected parts is covered
+    bx1 = max(0.0, ux1 - 0.15 * uw)
+    by1 = max(0.0, uy1 - 0.15 * uh)
+    bx2 = min(float(fw), ux2 + 0.15 * uw)
+    by2 = min(float(fh), uy2 + 0.15 * uh)
+
+    if recent_bulls:
+        # Pick the most recently seen bull nearest to the detected parts union
+        ucx, ucy = (ux1 + ux2) / 2.0, (uy1 + uy2) / 2.0
+        nearest = min(
+            recent_bulls,
+            key=lambda b: math.hypot(
+                ucx - (b.bbox[0] + b.bbox[2]) / 2.0,
+                ucy - (b.bbox[1] + b.bbox[3]) / 2.0,
+            ),
+        )
+        rb_w = max(40.0, nearest.bbox[2] - nearest.bbox[0])
+        rb_h = max(40.0, nearest.bbox[3] - nearest.bbox[1])
+        # If only a narrow subset of parts (e.g. tail alone) was detected, ensure the
+        # rescued box has realistic bull dimensions overlapping the recent bull + parts.
+        if (bx2 - bx1) < 0.65 * rb_w or (by2 - by1) < 0.65 * rb_h:
+            rcx = (nearest.bbox[0] + nearest.bbox[2]) / 2.0
+            rcy = (nearest.bbox[1] + nearest.bbox[3]) / 2.0
+            cx = 0.55 * ucx + 0.45 * rcx
+            cy = 0.55 * ucy + 0.45 * rcy
+            bx1 = max(0.0, min(bx1, cx - 0.5 * rb_w))
+            by1 = max(0.0, min(by1, cy - 0.5 * rb_h))
+            bx2 = min(float(fw), max(bx2, cx + 0.5 * rb_w))
+            by2 = min(float(fh), max(by2, cy + 0.5 * rb_h))
+
+    conf = max(0.45, min(0.85, max(float(a.conf) for a in bull_parts)))
+    return [ObjectDetection("bull", 19, "cow", conf, (bx1, by1, bx2, by2))]
 
 
 def _pose_has_human_upper_body(pose: Any) -> bool:
@@ -288,6 +360,8 @@ class FrameProcessor:
             anat_detector = AnatomyDetector(self.model_manager, self.config.anatomy_model_name)
             foul_model = self.model_manager.load_model("foul", self.config.foul_model_name)
             breed_classifier = self.model_manager.load_model("breed")
+            depth_estimator = DepthEstimator()
+            grip_classifier = GripClassifier()
             foul_is_shared_rfdetr = bool(getattr(foul_model, "is_rfdetr", False))
             foul_available = (foul_model is not None and not foul_is_shared_rfdetr) or anat_detector.has_foul_classes
 
@@ -298,13 +372,24 @@ class FrameProcessor:
 
             models_used = [self.config.object_model_name]
             if pose_detector.is_available:
-                models_used.append(self.config.pose_model_name)
+                if getattr(pose_detector.model, "is_rtmpose", False):
+                    models_used.extend(["rtmdet_nano_person.onnx", "rtmpose_m.onnx"])
+                else:
+                    models_used.append(self.config.pose_model_name)
             if anat_detector.is_available:
-                models_used.append(self.config.anatomy_model_name)
-            if foul_available:
+                if anat_detector.is_rfdetr:
+                    ckpt = getattr(anat_detector.model, "checkpoint_path", None)
+                    models_used.append(Path(ckpt).name if ckpt else "rfdetr-large.onnx")
+                else:
+                    models_used.append(self.config.anatomy_model_name)
+            if foul_available and not foul_is_shared_rfdetr:
                 models_used.append(self.config.foul_model_name)
             if breed_classifier is not None and getattr(breed_classifier, "is_available", False):
                 models_used.extend(["dinov2_encoder.onnx", "breed_classifier.onnx"])
+            if depth_estimator.is_available:
+                models_used.append("depth_anything_v2_small.onnx")
+            if grip_classifier.is_available:
+                models_used.append("grip_classifier.onnx")
 
             self.session.models_used = models_used
             self.session.anatomy_available = anat_detector.is_available
@@ -341,6 +426,8 @@ class FrameProcessor:
                 anatomy_available=anat_detector.is_available,
                 min_sustained_frames=2 if low_fps_mode else 3,
                 max_gap_frames=max(4, int(round(max(effective_fps, 4.0) * 1.5))),
+                depth_estimator=depth_estimator,
+                grip_classifier=grip_classifier,
             )
 
             annotated_path: Optional[Path] = None
@@ -357,6 +444,18 @@ class FrameProcessor:
                 video_writer = AnnotatedVideoWriter(
                     annotated_path, out_w, out_h, effective_fps
                 )
+
+            action_recognizer = TemporalActionRecognizer()
+            sampled_frame_count = 0
+            obj_ms_samples: List[float] = []
+            rtmdet_ms_samples: List[float] = []
+            rtmpose_ms_samples: List[float] = []
+            rfdetr_ms_samples: List[float] = []
+            frame_total_ms_samples: List[float] = []
+            total_pose_detections = 0
+            total_visible_wrists = 0
+            total_anat_detections = 0
+            cpu_samples: List[float] = []
 
             start_wall = time.monotonic()
             last_emit_wall = start_wall
@@ -403,11 +502,13 @@ class FrameProcessor:
                     video_path,
                     stride=sample_stride,
                     step_fn=_next_step,
-                    fast_skip=(self.config.preset == "fast"),
+                    fast_skip=(self.config.preset == "fast" and not is_short_clip),
                 ):
                     current_ts = ts
                     if self.cancel_event.is_set():
                         break
+                    t_frame_start = time.perf_counter()
+                    sampled_frame_count += 1
 
                     # Pause handling
                     if not self.pause_event.is_set():
@@ -459,6 +560,7 @@ class FrameProcessor:
                         else:
                             bull_dets, person_dets, quadruped_fallbacks = s_bulls, s_persons, s_quads
                     else:
+                        t_obj0 = time.perf_counter()
                         bull_dets, person_dets, quadruped_fallbacks, used_device = obj_detector.detect_with_fallbacks(
                             frame,
                             conf=self.config.object_conf,
@@ -466,6 +568,7 @@ class FrameProcessor:
                             device=device,
                             logo_exclusions=self.config.arena.logo_exclusions,
                         )
+                        obj_ms_samples.append((time.perf_counter() - t_obj0) * 1000.0)
                         device = used_device
                         if bull_dets or quadruped_fallbacks:
                             last_bull_seen_ts = ts
@@ -473,28 +576,62 @@ class FrameProcessor:
                         bull_dets, quadruped_fallbacks, bull_tracker, ts
                     )
 
-                    # Conditional Pose Inference: in Fast preset, run 320px cropped pose ONLY on the
-                    # expanded union ROI around active bull(s) when a nearby person exists (or active hold).
+                    # Conditional Pose Inference: run pose when a nearby person exists, during active clash,
+                    # or during a brief <=1.0s rear-view bull drop so RF-DETR can rescue the bull.
                     fh_frame, fw_frame = frame.shape[:2]
+                    recent_bull_boxes = [
+                        b.bbox
+                        for b in bull_tracker.registry.values()
+                        if 0.0 < (ts - b.last_seen_seconds) <= 1.0
+                    ]
+                    recent_bull_active = (not bull_dets) and bool(recent_bull_boxes)
+                    focus_bull_boxes = (
+                        [d.bbox for d in bull_dets] if bull_dets else recent_bull_boxes
+                    )
                     has_nearby = _any_person_near_bull(bull_dets, person_dets, fw_frame, fh_frame)
+                    if not has_nearby and recent_bull_active and person_dets:
+                        pseudo_bulls = [
+                            ObjectDetection("bull", 19, "cow", 0.5, fb) for fb in recent_bull_boxes
+                        ]
+                        has_nearby = _any_person_near_bull(
+                            pseudo_bulls, person_dets, fw_frame, fh_frame
+                        )
                     if has_nearby or len(interaction_analyzer._active) > 0:
                         last_clash_ts = ts
                     run_pose = (
                         self.config.preset == "detailed"
-                        or (has_nearby and bool(bull_dets))
-                        or (bool(bull_dets) and (ts - last_clash_ts) <= 1.2)
+                        or (has_nearby and (bool(bull_dets) or recent_bull_active))
+                        or ((bool(bull_dets) or recent_bull_active) and (ts - last_clash_ts) <= 1.2)
                     )
                     if run_pose:
-                        if self.config.preset == "fast" and bull_dets:
+                        is_rtmpose = bool(getattr(pose_detector.model, "is_rtmpose", False))
+                        if is_rtmpose:
+                            # Run RTMDet-Nano on the FULL frame (all tamers tracked) and batched
+                            # RTMPose-M on bull-proximate tamers (within 1.8x bull diagonal) so
+                            # distant gallery spectators do not waste CPU inference time.
+                            poses, used_device = pose_detector.detect(
+                                frame,
+                                conf=min(0.25, self.config.pose_conf),
+                                keypoint_conf=0.30,
+                                imgsz=320,
+                                device=device,
+                                focus_boxes=focus_bull_boxes or None,
+                            )
+                            if poses:
+                                person_dets = [
+                                    ObjectDetection("person", 0, "person", float(p.conf), p.bbox)
+                                    for p in poses
+                                ]
+                        elif self.config.preset == "fast" and bull_dets:
                             ux1 = min(d.bbox[0] for d in bull_dets)
                             uy1 = min(d.bbox[1] for d in bull_dets)
                             ux2 = max(d.bbox[2] for d in bull_dets)
                             uy2 = max(d.bbox[3] for d in bull_dets)
                             uw, uh = ux2 - ux1, uy2 - uy1
                             roi = (
-                                max(0, int(ux1 - 0.55 * uw)),
+                                max(0, int(ux1 - 0.85 * uw)),
                                 max(0, int(uy1 - 0.55 * uh)),
-                                min(fw_frame, int(ux2 + 0.55 * uw)),
+                                min(fw_frame, int(ux2 + 0.85 * uw)),
                                 min(fh_frame, int(uy2 + 0.55 * uh)),
                             )
                             poses, used_device = pose_detector.detect_in_roi(
@@ -514,7 +651,18 @@ class FrameProcessor:
                                 device=device,
                             )
                         device = used_device
-                        person_dets = _merge_clinging_pose_persons(bull_dets, person_dets, poses)
+                        if pose_detector.last_det_ms > 0.0:
+                            rtmdet_ms_samples.append(pose_detector.last_det_ms)
+                        if pose_detector.last_pose_ms > 0.0:
+                            rtmpose_ms_samples.append(pose_detector.last_pose_ms)
+                        total_pose_detections += len(poses)
+                        for p_det in poses:
+                            if p_det.left_wrist is not None:
+                                total_visible_wrists += 1
+                            if p_det.right_wrist is not None:
+                                total_visible_wrists += 1
+                        if not is_rtmpose:
+                            person_dets = _merge_clinging_pose_persons(bull_dets, person_dets, poses)
                     else:
                         poses = []
 
@@ -529,43 +677,69 @@ class FrameProcessor:
                     )
                     if (
                         not defer_rfdetr
-                        and bull_dets
+                        and (bull_dets or recent_bull_active)
                         and anat_detector.is_available
-                        and (has_tight_contact or (is_short_clip and has_nearby))
+                        and (has_tight_contact or (is_short_clip and has_nearby) or recent_bull_active)
                     ):
-                        # On CPU with RF-DETR-Large, run inside expanded bull union ROI
+                        # On short clips run fresh RF-DETR on every contact frame (no stale cached boxes)
                         anat_cache_interval = (
-                            0.0 if self.config.preset == "detailed"
-                            else (0.55 if is_short_clip else (1.60 if self.config.preset == "fast" else 0.50))
+                            0.0 if (self.config.preset == "detailed" or is_short_clip)
+                            else (1.60 if self.config.preset == "fast" else 0.50)
                         )
                         run_anat_now = (
                             (not anat_detector.is_rfdetr)
                             or self.config.preset == "detailed"
+                            or recent_bull_active
                             or (ts - last_anat_ts) >= anat_cache_interval
                             or not cached_anat_dets
                         )
                         if run_anat_now:
-                            ux1 = min(d.bbox[0] for d in bull_dets)
-                            uy1 = min(d.bbox[1] for d in bull_dets)
-                            ux2 = max(d.bbox[2] for d in bull_dets)
-                            uy2 = max(d.bbox[3] for d in bull_dets)
-                            uw, uh = ux2 - ux1, uy2 - uy1
-                            anat_roi = (
-                                max(0, int(ux1 - 0.35 * uw)),
-                                max(0, int(uy1 - 0.30 * uh)),
-                                min(fw_frame, int(ux2 + 0.35 * uw)),
-                                min(fh_frame, int(uy2 + 0.30 * uh)),
-                            )
-                            anat_dets, used_device = anat_detector.detect_in_roi(
-                                frame,
-                                roi_bbox=anat_roi,
-                                conf=min(0.25, self.config.anatomy_conf),
-                                imgsz=imgsz,
-                                device=device,
-                            )
+                            if anat_detector.is_rfdetr:
+                                # RF-DETR-Large always resizes to 896x896 (same compute cost full-frame vs crop)
+                                # and was trained on full broadcast frames; full-frame inference preserves
+                                # stretched tails and context without slicing them off.
+                                anat_dets, used_device = anat_detector.detect(
+                                    frame,
+                                    conf=min(0.25, self.config.anatomy_conf),
+                                    imgsz=imgsz,
+                                    device=device,
+                                )
+                            elif bull_dets:
+                                ux1 = min(d.bbox[0] for d in bull_dets)
+                                uy1 = min(d.bbox[1] for d in bull_dets)
+                                ux2 = max(d.bbox[2] for d in bull_dets)
+                                uy2 = max(d.bbox[3] for d in bull_dets)
+                                uw, uh = ux2 - ux1, uy2 - uy1
+                                anat_roi = (
+                                    max(0, int(ux1 - 0.75 * uw)),
+                                    max(0, int(uy1 - 0.40 * uh)),
+                                    min(fw_frame, int(ux2 + 0.75 * uw)),
+                                    min(fh_frame, int(uy2 + 0.40 * uh)),
+                                )
+                                anat_dets, used_device = anat_detector.detect_in_roi(
+                                    frame,
+                                    roi_bbox=anat_roi,
+                                    conf=min(0.25, self.config.anatomy_conf),
+                                    imgsz=imgsz,
+                                    device=device,
+                                )
+                            else:
+                                anat_dets = []
+                                used_device = device
                             device = used_device
+                            if anat_detector.last_inference_ms > 0.0:
+                                rfdetr_ms_samples.append(anat_detector.last_inference_ms)
+                            total_anat_detections += len(anat_dets)
                             cached_anat_dets = anat_dets
                             last_anat_ts = ts
+                            # Rescue dropped rear-view bull using RF-DETR's own bull body parts
+                            if not bull_dets and anat_dets:
+                                rescued = _rescue_bull_from_anatomy(
+                                    anat_dets, bull_tracker, ts, fw_frame, fh_frame
+                                )
+                                if rescued:
+                                    bull_dets = rescued
+                                    last_bull_seen_ts = ts
                         else:
                             anat_dets = cached_anat_dets
                     else:
@@ -653,6 +827,26 @@ class FrameProcessor:
                     )
                     last_active_interactions = active_overlay
 
+                    # Record temporal wrist-to-part motion trajectories for AI action analysis
+                    if active_overlay:
+                        b_diag_map = {
+                            b["bull_id"]: math.hypot(
+                                float(b["bbox"][2]) - float(b["bbox"][0]),
+                                float(b["bbox"][3]) - float(b["bbox"][1]),
+                            )
+                            for b in last_bulls
+                        }
+                        for ov in active_overlay:
+                            action_recognizer.record_observation(
+                                event_id=ov["event_id"],
+                                ts=ts,
+                                wrist_xy=ov.get("wrist_point"),
+                                part_xy=ov.get("target_point"),
+                                bull_diag=b_diag_map.get(ov["bull_id"], 200.0),
+                                region=ov.get("anatomical_region", "general_body"),
+                                conf=float(ov.get("confidence", 0.0)),
+                            )
+
                     if defer_rfdetr and active_overlay:
                         bull_map = {b["bull_id"]: tuple(float(v) for v in b["bbox"]) for b in last_bulls}
                         tamer_map = {t["tamer_id"]: tuple(float(v) for v in t["bbox"]) for t in last_tamers}
@@ -738,6 +932,14 @@ class FrameProcessor:
                             annotated = cv2.resize(annotated, (out_w, out_h), interpolation=cv2.INTER_AREA)
                         video_writer.write(annotated)
 
+                    frame_total_ms_samples.append((time.perf_counter() - t_frame_start) * 1000.0)
+                    if sampled_frame_count % 5 == 1:
+                        try:
+                            import psutil  # type: ignore
+
+                            cpu_samples.append(float(psutil.cpu_percent(interval=None)))
+                        except Exception:
+                            pass
                     processed_count = min(max(1, self.video.total_frames), frame_idx + sample_stride)
                     now_wall = time.monotonic()
 
@@ -932,6 +1134,84 @@ class FrameProcessor:
                     except Exception as exc:
                         logger.warning("Breed classification failed for bull %s: %s", bid, exc)
 
+            total_proc_sec = round(max(0.01, time.monotonic() - start_wall), 2)
+            avg_obj_ms = round(sum(obj_ms_samples) / len(obj_ms_samples), 2) if obj_ms_samples else 0.0
+            avg_rtmdet_ms = round(sum(rtmdet_ms_samples) / len(rtmdet_ms_samples), 2) if rtmdet_ms_samples else 0.0
+            avg_rtmpose_ms = round(sum(rtmpose_ms_samples) / len(rtmpose_ms_samples), 2) if rtmpose_ms_samples else 0.0
+            avg_rfdetr_ms = round(sum(rfdetr_ms_samples) / len(rfdetr_ms_samples), 2) if rfdetr_ms_samples else 0.0
+            avg_frame_ms = (
+                round(sum(frame_total_ms_samples) / len(frame_total_ms_samples), 2)
+                if frame_total_ms_samples
+                else 0.0
+            )
+            exec_provider = str(
+                getattr(
+                    anat_detector.model,
+                    "active_provider",
+                    getattr(pose_detector.model, "active_provider", "CPUExecutionProvider"),
+                )
+            )
+            gpu_mem_mb: Optional[float] = None
+            gpu_util_pct: Optional[float] = None
+            try:
+                import torch as _torch
+
+                if _torch.cuda.is_available():
+                    gpu_mem_mb = round(_torch.cuda.memory_allocated() / (1024 * 1024), 1)
+            except Exception:
+                pass
+
+            # Assess temporal certainty tiers across all events (confirmed / uncertain / normal_interaction)
+            tier_counts = {"confirmed": 0, "uncertain": 0, "normal_interaction": 0}
+            for ev in all_events:
+                ass = action_recognizer.assess_event(ev)
+                tier_counts[ass.certainty_tier] = tier_counts.get(ass.certainty_tier, 0) + 1
+
+            perf_report = PerformanceReport(
+                total_video_duration_seconds=round(float(self.video.duration_seconds), 2),
+                total_processing_time_seconds=total_proc_sec,
+                sampled_frames=sampled_frame_count,
+                processing_fps=round(processed_count / max(0.01, total_proc_sec), 2),
+                avg_frame_latency_ms=avg_frame_ms,
+                rtmdet_avg_ms=avg_rtmdet_ms,
+                rtmpose_avg_ms=avg_rtmpose_ms,
+                rfdetr_avg_ms=avg_rfdetr_ms,
+                object_detector_avg_ms=avg_obj_ms,
+                total_pipeline_latency_ms=round(
+                    avg_obj_ms + avg_rtmdet_ms + avg_rtmpose_ms + avg_rfdetr_ms, 2
+                ),
+                execution_provider=exec_provider,
+                cpu_utilization_percent=round(sum(cpu_samples) / len(cpu_samples), 1) if cpu_samples else None,
+                gpu_utilization_percent=gpu_util_pct,
+                gpu_memory_mb=gpu_mem_mb,
+                models_active={
+                    "pose_detector": (
+                        "RTMDet-Nano + RTMPose-M ONNX"
+                        if getattr(pose_detector.model, "is_rtmpose", False)
+                        else "YOLOv8n-Pose"
+                    ),
+                    "bull_anatomy": (
+                        f"RF-DETR Large ONNX ({getattr(anat_detector.model, '_ort_hw', (896, 896))[0]}px)"
+                        if anat_detector.is_rfdetr
+                        else "Custom Anatomy"
+                    ),
+                    "breed_classifier": (
+                        "DINOv2-Small ONNX"
+                        if (breed_classifier is not None and getattr(breed_classifier, "is_available", False))
+                        else "Unavailable"
+                    ),
+                },
+                detection_quality={
+                    "pose_detections_total": total_pose_detections,
+                    "visible_wrists_total": total_visible_wrists,
+                    "anatomy_part_detections_total": total_anat_detections,
+                    "rfdetr_class_thresholds": anat_detector.active_thresholds,
+                    "temporal_certainty_tiers": tier_counts,
+                },
+                foul_evaluation=evaluate_foul_predictions(all_events, ground_truth_fouls=None),
+                model_readiness=action_recognizer.get_model_readiness_report(),
+            )
+
             summary, bulls_list, tamers_list = build_session_analytics(
                 session_id=sid,
                 bull_tracker=bull_tracker,
@@ -943,6 +1223,7 @@ class FrameProcessor:
                 foul_available=foul_available,
                 foul_detections=foul_detections_count,
                 bull_breeds=bull_breeds,
+                performance_report=perf_report,
             )
 
             self.repo.save_bulls(sid, bulls_list)

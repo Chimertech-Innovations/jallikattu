@@ -172,19 +172,30 @@ export function VideoPlayerPanel({
           <div className="relative h-2.5 w-full rounded bg-slate-200 dark:bg-slate-800">
             {events.slice(0, 150).map((ev) => {
               const pct = Math.min(100, Math.max(0, (ev.start_seconds / duration) * 100));
+              const isTrueFoul =
+                ev.safety_review_flag &&
+                (ev.anatomical_region === "bull_horn" ||
+                  ev.anatomical_region === "bull_tail" ||
+                  ev.anatomical_region === "bull_hind_legs");
+              const isValidHump =
+                ev.anatomical_region === "bull_hump" &&
+                ev.event_type === "sustained_apparent_contact";
+              const markerColor = isTrueFoul
+                ? "bg-red-500"
+                : isValidHump
+                ? "bg-emerald-500"
+                : "bg-amber-400/75";
               return (
                 <button
                   key={ev.event_id}
                   type="button"
-                  title={`${ev.event_id}: ${ev.bull_id} ↔ ${ev.tamer_id} @ ${ev.start_seconds.toFixed(1)}s`}
+                  title={`${ev.event_id}: ${ev.bull_id} ↔ ${ev.tamer_id} (${ev.anatomical_region}) @ ${ev.start_seconds.toFixed(1)}s`}
                   onClick={() => {
                     if (videoRef.current) videoRef.current.currentTime = ev.start_seconds;
                     setCurrentTime(ev.start_seconds);
                   }}
                   style={{ left: `${pct}%` }}
-                  className={`absolute top-0 h-2.5 w-1 -translate-x-1/2 rounded-full ${
-                    ev.safety_review_flag ? "bg-red-500" : "bg-amber-500"
-                  }`}
+                  className={`absolute top-0 h-2.5 w-1 -translate-x-1/2 rounded-full ${markerColor}`}
                 />
               );
             })}

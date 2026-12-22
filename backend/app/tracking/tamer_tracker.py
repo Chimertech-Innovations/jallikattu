@@ -62,28 +62,39 @@ class TamerTracker(TrackManager):
         timestamp_seconds: float,
         frame_w: int,
         active_ids_in_frame: set[str],
+        max_gap: float = 1.5,
+        tight_dist_cap: Optional[float] = None,
     ) -> Optional[str]:
         """Re-link a briefly occluded clinging tamer within 1.5s to preserve continuous hold intervals."""
         nx = (bbox[0] + bbox[2]) / 2.0
         ny = (bbox[1] + bbox[3]) / 2.0
         n_area = max(1.0, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
-        max_dist = max(65.0, frame_w * 0.085)
         best_id: Optional[str] = None
         best_dist = float("inf")
         for sid, existing in self.registry.items():
             if sid in active_ids_in_frame:
                 continue
             gap = timestamp_seconds - existing.last_seen_seconds
-            if gap <= 0.0 or gap > 1.5:
+            if gap <= 0.0 or gap > max_gap:
                 continue
+            # Allow larger pixel shift on consecutive frames (<=0.45s) during fast camera pans
+            max_dist = (
+                max(140.0, frame_w * 0.22)
+                if gap <= 0.45
+                else max(90.0, frame_w * 0.14)
+            )
+            if tight_dist_cap is not None:
+                max_dist = min(max_dist, tight_dist_cap)
             e_area = max(1.0, (existing.bbox[2] - existing.bbox[0]) * (existing.bbox[3] - existing.bbox[1]))
-            if not (0.40 <= (n_area / e_area) <= 2.4):
+            if not (0.35 <= (n_area / e_area) <= 2.8):
                 continue
             ex = (existing.bbox[0] + existing.bbox[2]) / 2.0
             ey = (existing.bbox[1] + existing.bbox[3]) / 2.0
             d = math.hypot(nx - ex, ny - ey)
-            if d <= max_dist and d < best_dist:
-                best_dist = d
+            # Strongly prefer tracks from the immediately preceding frame over stale lost tracks
+            effective_dist = d + gap * 120.0
+            if d <= max_dist and effective_dist < best_dist:
+                best_dist = effective_dist
                 best_id = sid
         return best_id
 
@@ -107,8 +118,8 @@ class TamerTracker(TrackManager):
             [d.class_id for d in participants],
         )
         tracked_arr = self._tracker.update(det_batch, frame)
-        if tracked_arr is None or len(tracked_arr) == 0:
-            return []
+        if tracked_arr is None:
+            tracked_arr = []
 
         active_ids_in_frame: set[str] = set()
         rows = []
@@ -178,6 +189,36 @@ class TamerTracker(TrackManager):
             else:
                 sid = self._raw_to_session_id[scoped_key]
                 obj = self.registry[sid]
+                # Guard against stale lost ByteTrack tracks (>1.0s old) drifting across the frame
+                # and hijacking a newly-entered/rescued tamer seen at this exact spot last frame.
+                if (timestamp_seconds - obj.last_seen_seconds) > 1.0:
+                    best_recent_sid: Optional[str] = None
+                    best_recent_iou = 0.30
+                    b_area = max(1.0, (x2 - x1) * (y2 - y1))
+                    for r_sid, r_obj in self.registry.items():
+                        if r_sid in active_ids_in_frame:
+                            continue
+                        r_gap = timestamp_seconds - r_obj.last_seen_seconds
+                        if r_gap <= 0.0 or r_gap > 0.45:
+                            continue
+                        ix1, iy1 = max(x1, r_obj.bbox[0]), max(y1, r_obj.bbox[1])
+                        ix2, iy2 = min(x2, r_obj.bbox[2]), min(y2, r_obj.bbox[3])
+                        if ix2 > ix1 and iy2 > iy1:
+                            inter = (ix2 - ix1) * (iy2 - iy1)
+                            r_area = max(
+                                1.0,
+                                (r_obj.bbox[2] - r_obj.bbox[0]) * (r_obj.bbox[3] - r_obj.bbox[1]),
+                            )
+                            iou = inter / max(1.0, b_area + r_area - inter)
+                            if iou >= best_recent_iou:
+                                best_recent_iou = iou
+                                best_recent_sid = r_sid
+                    if best_recent_sid is not None:
+                        active_ids_in_frame.discard(sid)
+                        sid = best_recent_sid
+                        self._raw_to_session_id[scoped_key] = sid
+                        active_ids_in_frame.add(sid)
+                        obj = self.registry[sid]
                 obj.bbox = bbox
                 obj.conf = score
                 obj.last_seen_seconds = timestamp_seconds
@@ -185,4 +226,59 @@ class TamerTracker(TrackManager):
                 obj.total_frames_seen += 1
                 obj.conf_sum += score
             active.append(obj)
+
+        # Rescue high-confidence newly entered or sprinting tamers that ByteTrack leaves
+        # unconfirmed at 3-4 FPS (when fast motion + camera pan lowers frame-to-frame IoU).
+        for det in participants:
+            if det.conf < 0.38:
+                continue
+            bx1, by1, bx2, by2 = det.bbox
+            det_area = max(1.0, (bx2 - bx1) * (by2 - by1))
+            covered = False
+            for ex in active:
+                ix1, iy1 = max(bx1, ex.bbox[0]), max(by1, ex.bbox[1])
+                ix2, iy2 = min(bx2, ex.bbox[2]), min(by2, ex.bbox[3])
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    ex_area = max(1.0, (ex.bbox[2] - ex.bbox[0]) * (ex.bbox[3] - ex.bbox[1]))
+                    if inter / max(1.0, det_area + ex_area - inter) >= 0.25:
+                        covered = True
+                        break
+            if covered:
+                continue
+            reid_sid = self._find_occlusion_reid_match(
+                det.bbox,
+                timestamp_seconds,
+                w,
+                active_ids_in_frame,
+                max_gap=0.45,
+                tight_dist_cap=120.0,
+            )
+            if reid_sid is not None:
+                obj = self.registry[reid_sid]
+                obj.bbox = det.bbox
+                obj.conf = det.conf
+                obj.last_seen_seconds = timestamp_seconds
+                obj.last_seen_frame = frame_index
+                obj.total_frames_seen += 1
+                obj.conf_sum += det.conf
+                active_ids_in_frame.add(reid_sid)
+                active.append(obj)
+            else:
+                new_sid = self._allocate_id()
+                obj = TrackedObject(
+                    session_scoped_id=new_sid,
+                    raw_track_id=-1,
+                    bbox=det.bbox,
+                    conf=det.conf,
+                    first_seen_seconds=timestamp_seconds,
+                    last_seen_seconds=timestamp_seconds,
+                    last_seen_frame=frame_index,
+                    total_frames_seen=1,
+                    conf_sum=det.conf,
+                )
+                self.registry[new_sid] = obj
+                active_ids_in_frame.add(new_sid)
+                active.append(obj)
+
         return active

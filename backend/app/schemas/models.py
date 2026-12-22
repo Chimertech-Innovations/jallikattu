@@ -161,6 +161,27 @@ class HealthResponse(BaseModel):
     timestamp: str = Field(default_factory=utc_now_iso)
 
 
+class PerformanceReport(BaseModel):
+    total_video_duration_seconds: float = 0.0
+    total_processing_time_seconds: float = 0.0
+    sampled_frames: int = 0
+    processing_fps: float = 0.0
+    avg_frame_latency_ms: float = 0.0
+    rtmdet_avg_ms: float = 0.0
+    rtmpose_avg_ms: float = 0.0
+    rfdetr_avg_ms: float = 0.0
+    object_detector_avg_ms: float = 0.0
+    total_pipeline_latency_ms: float = 0.0
+    execution_provider: str = "CPUExecutionProvider"
+    cpu_utilization_percent: Optional[float] = None
+    gpu_utilization_percent: Optional[float] = None
+    gpu_memory_mb: Optional[float] = None
+    models_active: Dict[str, str] = Field(default_factory=dict)
+    detection_quality: Dict[str, Any] = Field(default_factory=dict)
+    foul_evaluation: Dict[str, Any] = Field(default_factory=dict)
+    model_readiness: Dict[str, Any] = Field(default_factory=dict)
+
+
 class SessionSummary(BaseModel):
     unique_bulls: int = 0
     unique_tamers: int = 0
@@ -187,6 +208,7 @@ class SessionSummary(BaseModel):
     foul_available: bool = False
     calibration_enabled: bool = False
     pixels_per_meter: Optional[float] = None
+    performance_report: Optional[PerformanceReport] = None
 
 
 class ProgressState(BaseModel):

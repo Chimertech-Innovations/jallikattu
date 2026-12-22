@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import List, Literal
 
@@ -53,9 +55,13 @@ class Settings(BaseSettings):
 
     OBJECT_MODEL_PATH: Path = PROJECT_ROOT / "models" / "yolov8n.pt"
     POSE_MODEL_PATH: Path = PROJECT_ROOT / "models" / "yolov8n-pose.pt"
+    RTMPOSE_MODEL_DIR: Path = PROJECT_ROOT / "models" / "rtmpose_handover"
     ANATOMY_MODEL_PATH: Path = PROJECT_ROOT / "models" / "best.pt"
+    RFDETR_V2D_DIR: Path = PROJECT_ROOT / "models" / "rfdetr_v2d"
     FOUL_MODEL_PATH: Path = PROJECT_ROOT / "models" / "foul_model.pt"
     BREED_MODEL_DIR: Path = PROJECT_ROOT / "models" / "breed_classifier"
+    DEPTH_MODEL_DIR: Path = PROJECT_ROOT / "models" / "depth_anything_v2"
+    GRIP_MODEL_DIR: Path = PROJECT_ROOT / "models" / "grip_classifier"
 
     DEFAULT_DEVICE: Literal["auto", "cpu", "cuda"] = "auto"
     DEFAULT_TRACKER: Literal["bytetrack", "botsort"] = "bytetrack"
@@ -96,11 +102,15 @@ class Settings(BaseSettings):
         return self.STORAGE_DIR / "logs"
 
     @property
+    def tmp_dir(self) -> Path:
+        return self.STORAGE_DIR / "tmp"
+
+    @property
     def custom_models_dir(self) -> Path:
         return self.MODELS_DIR / "custom"
 
     def ensure_directories(self) -> None:
-        """Create required storage and model directories if they do not exist."""
+        """Create required storage and model directories and route temp files to STORAGE_DIR/tmp."""
         for directory in (
             self.STORAGE_DIR,
             self.uploads_dir,
@@ -109,10 +119,16 @@ class Settings(BaseSettings):
             self.sessions_dir,
             self.reports_dir,
             self.logs_dir,
+            self.tmp_dir,
             self.MODELS_DIR,
             self.custom_models_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+        tmp_str = str(self.tmp_dir.resolve())
+        os.environ["TMP"] = tmp_str
+        os.environ["TEMP"] = tmp_str
+        os.environ["TMPDIR"] = tmp_str
+        tempfile.tempdir = tmp_str
 
 
 settings = Settings()

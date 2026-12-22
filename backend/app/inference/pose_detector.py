@@ -86,6 +86,14 @@ class PoseDetector:
     def is_available(self) -> bool:
         return self.model is not None
 
+    @property
+    def last_det_ms(self) -> float:
+        return float(getattr(self, "_last_det_ms", getattr(self.model, "last_det_ms", 0.0)))
+
+    @property
+    def last_pose_ms(self) -> float:
+        return float(getattr(self, "_last_pose_ms", getattr(self.model, "last_pose_ms", 0.0)))
+
     def detect(
         self,
         frame: np.ndarray,
@@ -94,6 +102,7 @@ class PoseDetector:
         imgsz: int,
         device: str,
         offset_xy: Tuple[int, int] = (0, 0),
+        focus_boxes: Optional[List[Tuple[float, float, float, float]]] = None,
     ) -> Tuple[List[PoseDetection], str]:
         if self.model is None:
             return [], device
@@ -107,13 +116,29 @@ class PoseDetector:
         ox, oy = offset_xy
 
         if getattr(active_model, "is_ort_pose", False):
-            raw_poses = active_model.predict_poses(frame, conf=conf)
-            used_device = "cpu"
+            # Preserve RTMPose-M handover KPT_THRESHOLD=0.30 when using RTMPose-M
+            is_rtmpose = bool(getattr(active_model, "is_rtmpose", False))
+            eff_kpt_conf = (
+                float(getattr(active_model, "default_kpt_threshold", keypoint_conf))
+                if is_rtmpose
+                else keypoint_conf
+            )
+            if is_rtmpose and focus_boxes:
+                raw_poses = active_model.predict_poses(frame, conf=conf, focus_boxes=focus_boxes)
+            else:
+                raw_poses = active_model.predict_poses(frame, conf=conf)
+            self._last_det_ms = float(getattr(active_model, "last_det_ms", 0.0))
+            self._last_pose_ms = float(getattr(active_model, "last_pose_ms", 0.0))
+            used_device = (
+                "cuda:0"
+                if "CUDA" in str(getattr(active_model, "active_provider", ""))
+                else "cpu"
+            )
             for bbox, score, kpts_arr in raw_poses:
                 klist: List[Keypoint2D] = []
                 for idx in range(17):
                     raw_x, raw_y, kc = float(kpts_arr[idx][0]), float(kpts_arr[idx][1]), float(kpts_arr[idx][2])
-                    visible = kc >= keypoint_conf and (raw_x > 1.0 or raw_y > 1.0)
+                    visible = kc >= eff_kpt_conf and (raw_x > 1.0 or raw_y > 1.0)
                     klist.append(
                         Keypoint2D(
                             index=idx,

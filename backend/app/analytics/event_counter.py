@@ -8,6 +8,7 @@ from app.analytics.arena_analyzer import ArenaAnalyzer
 from app.schemas.models import (
     BullRecord,
     InteractionEvent,
+    PerformanceReport,
     SessionSummary,
     TamerRecord,
 )
@@ -26,6 +27,7 @@ def build_session_analytics(
     foul_available: bool = False,
     foul_detections: int = 0,
     bull_breeds: Optional[Dict[str, Tuple[Optional[str], Optional[float], Dict[str, float]]]] = None,
+    performance_report: Optional[PerformanceReport] = None,
 ) -> Tuple[SessionSummary, List[BullRecord], List[TamerRecord]]:
     """Compute BullRecord[], TamerRecord[], and SessionSummary strictly from observed data."""
     bull_events_map: Dict[str, List[InteractionEvent]] = {}
@@ -142,7 +144,12 @@ def build_session_analytics(
         tail_contacts=sum(b.tail_contacts for b in bull_records),
         hind_leg_contacts=sum(b.hind_leg_contacts for b in bull_records),
         general_contacts=sum(b.general_contacts for b in bull_records),
-        holding_actions=sum(1 for e in events if e.action_label == "bull_holding"),
+        holding_actions=sum(
+            1
+            for e in events
+            if e.action_label == "bull_holding"
+            and e.anatomical_region not in ("bull_horn", "bull_tail", "bull_hind_legs")
+        ),
         foul_detections=max(
             foul_detections,
             sum(
@@ -157,6 +164,7 @@ def build_session_analytics(
         foul_available=foul_available,
         calibration_enabled=arena_analyzer.pixels_per_meter is not None,
         pixels_per_meter=arena_analyzer.pixels_per_meter,
+        performance_report=performance_report,
     )
 
     return summary, bull_records, tamer_records

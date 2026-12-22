@@ -14,6 +14,14 @@ from app.utils.logging_utils import logger
 
 EXPECTED_ANATOMY_LABELS = {"bull_hump", "bull_horn", "bull_tail", "bull_hind_legs"}
 
+# Validated class-specific RF-DETR confidence thresholds (Supriya's benchmark)
+RFDETR_CLASS_THRESHOLDS: Dict[str, float] = {
+    "bull_hind_legs": 0.40,
+    "bull_horn": 0.35,
+    "bull_hump": 0.40,
+    "bull_tail": 0.35,
+}
+
 
 def normalize_anatomy_label(raw_name: str) -> Optional[str]:
     norm = raw_name.strip().lower().replace("-", "_").replace(" ", "_")
@@ -91,6 +99,17 @@ class AnatomyDetector:
     def is_rfdetr(self) -> bool:
         return bool(getattr(self.model, "is_rfdetr", False))
 
+    @property
+    def last_inference_ms(self) -> float:
+        return float(getattr(self.model, "last_inference_ms", 0.0))
+
+    @property
+    def active_thresholds(self) -> Dict[str, float]:
+        model_th = getattr(self.model, "class_thresholds", None)
+        if isinstance(model_th, dict) and model_th:
+            return model_th
+        return RFDETR_CLASS_THRESHOLDS
+
     def detect(
         self,
         frame: np.ndarray,
@@ -107,10 +126,17 @@ class AnatomyDetector:
         frame_area = float(max(1, fh * fw))
         detections: List[AnatomyDetection] = []
         if self.is_rfdetr:
-            raw_boxes, used_device = self.model.predict_boxes(frame, conf=conf, device=device)
+            cls_thresholds = self.active_thresholds
+            min_rf_conf = min(cls_thresholds.values()) if cls_thresholds else conf
+            raw_boxes, used_device = self.model.predict_boxes(
+                frame, conf=max(conf, min_rf_conf), device=device
+            )
             for (x1, y1, x2, y2), score, cid in raw_boxes:
                 label = self.class_map.get(int(cid))
                 if not label:
+                    continue
+                class_min_conf = max(conf, cls_thresholds.get(label, conf))
+                if float(score) < class_min_conf:
                     continue
                 # Ignore tiny lower-left TV broadcast bull overlay logos on full-frame scans
                 if ox == 0 and oy == 0:
@@ -190,14 +216,16 @@ def associate_anatomy_to_bulls(
         best_score = 0.0
         for bull in tracked_bulls:
             bx1, by1, bx2, by2 = bull["bbox"]
-            # Slightly expanded bull box for tail/horn edge tolerances
+            # Expanded bull box for anatomy association: stretched tails extend up to ~65% behind rump
             bw, bh = bx2 - bx1, by2 - by1
-            expanded = (bx1 - 0.1 * bw, by1 - 0.1 * bh, bx2 + 0.1 * bw, by2 + 0.1 * bh)
+            margin_x = 0.65 * bw if anat.label == "bull_tail" else 0.25 * bw
+            margin_y = 0.30 * bh if anat.label == "bull_tail" else 0.18 * bh
+            expanded = (bx1 - margin_x, by1 - margin_y, bx2 + margin_x, by2 + margin_y)
             contain = box_containment_ratio(anat.bbox, expanded)
             iou = compute_iou(anat.bbox, bull["bbox"])
             center_inside = expanded[0] <= ax <= expanded[2] and expanded[1] <= ay <= expanded[3]
             score = contain + iou + (0.25 if center_inside else 0.0)
-            if score > best_score and (contain >= 0.25 or center_inside or iou >= 0.05):
+            if score > best_score and (contain >= 0.20 or center_inside or iou >= 0.03):
                 best_score = score
                 best_bull_id = bull["bull_id"]
         anat.bull_id = best_bull_id

@@ -32,6 +32,15 @@ class ModelManager:
         return "cuda:0" if torch.cuda.is_available() else "cpu"
 
     def resolve_model_path(self, role: str, model_name: Optional[str] = None) -> Path:
+        if role == "pose" and (model_name in (None, "", "yolov8n-pose.pt", "rtmpose_m.onnx")):
+            rtm_pose = settings.RTMPOSE_MODEL_DIR / "models" / "rtmpose_m.onnx"
+            rtm_det = settings.RTMPOSE_MODEL_DIR / "models" / "rtmdet_nano_person.onnx"
+            if rtm_pose.exists() and rtm_det.exists():
+                return rtm_pose
+        if role in ("anatomy", "foul") and (model_name in (None, "", "best.pt", "rfdetr-large.onnx")):
+            v2d_onnx = settings.RFDETR_V2D_DIR / "rfdetr-large.onnx"
+            if v2d_onnx.exists():
+                return v2d_onnx
         if model_name:
             # Check custom_models_dir first, then models_dir
             for base in (settings.custom_models_dir, settings.MODELS_DIR):
@@ -45,8 +54,15 @@ class ModelManager:
         if role == "object":
             return settings.OBJECT_MODEL_PATH
         if role == "pose":
+            rtm_pose = settings.RTMPOSE_MODEL_DIR / "models" / "rtmpose_m.onnx"
+            rtm_det = settings.RTMPOSE_MODEL_DIR / "models" / "rtmdet_nano_person.onnx"
+            if rtm_pose.exists() and rtm_det.exists():
+                return rtm_pose
             return settings.POSE_MODEL_PATH
         if role == "anatomy":
+            v2d_onnx = settings.RFDETR_V2D_DIR / "rfdetr-large.onnx"
+            if v2d_onnx.exists():
+                return v2d_onnx
             if settings.ANATOMY_MODEL_PATH.exists():
                 return settings.ANATOMY_MODEL_PATH
             rfdetr_default = settings.MODELS_DIR / "rfdetr_large_v1.pth"
@@ -54,6 +70,9 @@ class ModelManager:
                 return rfdetr_default
             return settings.ANATOMY_MODEL_PATH
         if role == "foul":
+            v2d_onnx = settings.RFDETR_V2D_DIR / "rfdetr-large.onnx"
+            if v2d_onnx.exists():
+                return v2d_onnx
             if settings.FOUL_MODEL_PATH.exists():
                 return settings.FOUL_MODEL_PATH
             rfdetr_default = settings.MODELS_DIR / "rfdetr_large_v1.pth"
@@ -111,12 +130,21 @@ class ModelManager:
             try:
                 if not torch.cuda.is_available():
                     torch.set_num_threads(min(4, os.cpu_count() or 4))
-                if path.suffix.lower() == ".pth":
+                if role == "pose" and path.name == "rtmpose_m.onnx":
+                    from app.inference.rtmpose_adapter import ORTRTMPoseModel
+
+                    model = ORTRTMPoseModel(
+                        handover_dir=settings.RTMPOSE_MODEL_DIR,
+                        prefer_gpu=(self.resolve_device("auto") != "cpu"),
+                    )
+                elif path.suffix.lower() == ".pth" or (
+                    role in ("anatomy", "foul") and path.suffix.lower() == ".onnx"
+                ):
                     from app.inference.rfdetr_adapter import RFDETRDetectorWrapper
 
                     model = RFDETRDetectorWrapper(
                         checkpoint_path=path,
-                        resolution=704,
+                        resolution=896 if "v2d" in str(path).lower() else 704,
                         device=self.resolve_device("auto"),
                     )
                 else:
@@ -139,6 +167,9 @@ class ModelManager:
             onnx_path = settings.MODELS_DIR / f"yolov8n_{imgsz}.onnx"
             kind = "detect"
         elif role == "pose" and base_name in ("", "yolov8n-pose.pt") and imgsz == 320:
+            # Prefer RTMDet-Nano + RTMPose-M ONNX handover when installed
+            if (settings.RTMPOSE_MODEL_DIR / "models" / "rtmpose_m.onnx").exists():
+                return self.load_model("pose", model_name)
             onnx_path = settings.MODELS_DIR / "yolov8n-pose_320.onnx"
             kind = "pose"
         else:

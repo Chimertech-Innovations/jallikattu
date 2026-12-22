@@ -43,36 +43,52 @@ class RFDETRDetectorWrapper:
         self._ort_input_name: Optional[str] = None
         self._ort_hw: Tuple[int, int] = (resolution, resolution)
         self._model: Optional[Any] = None
+        self.class_thresholds: Dict[str, float] = {}
+        self.active_provider: str = "CPUExecutionProvider"
+        self.last_inference_ms: float = 0.0
 
-        onnx_candidate = checkpoint_path.with_suffix(".onnx")
-        rf_device = "cuda" if ("cuda" in str(device).lower() and torch.cuda.is_available()) else "cpu"
+        onnx_candidate = (
+            checkpoint_path
+            if checkpoint_path.suffix.lower() == ".onnx"
+            else checkpoint_path.with_suffix(".onnx")
+        )
+        prefer_gpu = "cpu" not in str(device).lower()
 
-        if rf_device == "cpu" and onnx_candidate.exists():
+        if onnx_candidate.exists():
             try:
-                from app.inference.onnx_runner import create_cpu_ort_session
+                from app.inference.onnx_runner import create_ort_session
 
-                self._ort_session = create_cpu_ort_session(onnx_candidate)
+                self._ort_session = create_ort_session(onnx_candidate, prefer_gpu=prefer_gpu)
+                self.active_provider = (
+                    self._ort_session.get_providers() or ["CPUExecutionProvider"]
+                )[0]
                 inp = self._ort_session.get_inputs()[0]
                 self._ort_input_name = inp.name
                 shape = inp.shape
                 if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int):
                     self._ort_hw = (int(shape[2]), int(shape[3]))
-                self.names = self._load_labels(checkpoint_path)
+                self.names, self.class_thresholds = self._load_labels_and_thresholds(onnx_candidate)
                 self.num_classes = len(self.names)
                 logger.info(
-                    "Loaded RF-DETR-Large ONNXRuntime CPU model from %s (input=%s, names=%s)",
+                    "Loaded RF-DETR-Large ONNXRuntime model from %s (provider=%s, input=%s, names=%s, thresholds=%s)",
                     onnx_candidate,
+                    self.active_provider,
                     self._ort_hw,
                     self.names,
+                    self.class_thresholds,
                 )
                 return
             except Exception as exc:
+                if checkpoint_path.suffix.lower() == ".onnx":
+                    raise
                 logger.warning(
                     "Failed to load RF-DETR ONNX (%s), falling back to PyTorch checkpoint: %s",
                     onnx_candidate.name,
                     exc,
                 )
                 self._ort_session = None
+
+        rf_device = "cuda" if ("cuda" in str(device).lower() and torch.cuda.is_available()) else "cpu"
 
         self.num_classes = self._inspect_num_classes(checkpoint_path)
 
@@ -98,6 +114,24 @@ class RFDETRDetectorWrapper:
             rf_device,
             self.names,
         )
+
+    @classmethod
+    def _load_labels_and_thresholds(
+        cls, model_path: Path
+    ) -> Tuple[Dict[int, str], Dict[str, float]]:
+        names = cls._load_labels(model_path)
+        thresholds: Dict[str, float] = {}
+        ct_path = model_path.parent / "class_thresholds.json"
+        if ct_path.exists():
+            try:
+                data = json.loads(ct_path.read_text(encoding="utf-8"))
+                if isinstance(data.get("classes"), list) and data["classes"]:
+                    names = {idx: str(c) for idx, c in enumerate(data["classes"])}
+                if isinstance(data.get("thresholds"), dict):
+                    thresholds = {str(k): float(v) for k, v in data["thresholds"].items()}
+            except Exception:
+                pass
+        return names, thresholds
 
     @classmethod
     def _load_labels(cls, checkpoint_path: Path) -> Dict[int, str]:
@@ -131,6 +165,9 @@ class RFDETRDetectorWrapper:
     ) -> Tuple[List[Tuple[Tuple[float, float, float, float], float, int]], str]:
         """Run RF-DETR inference on a BGR numpy frame and return (xyxy, score, class_id) list."""
         if self._ort_session is not None and self._ort_input_name is not None:
+            import time
+
+            t0 = time.perf_counter()
             fh, fw = frame_bgr.shape[:2]
             ih, iw = self._ort_hw
             rgb_resized = cv2.cvtColor(
@@ -143,6 +180,7 @@ class RFDETRDetectorWrapper:
             )
             with self._lock:
                 dets_arr, logits_arr = self._ort_session.run(None, {self._ort_input_name: norm})
+            self.last_inference_ms = (time.perf_counter() - t0) * 1000.0
             boxes_norm = dets_arr[0]
             fg_logits = logits_arr[0][:, : self.num_classes]
             probs = 1.0 / (1.0 + np.exp(-np.clip(fg_logits, -40.0, 40.0)))
@@ -157,7 +195,8 @@ class RFDETRDetectorWrapper:
                 x2 = max(x1, min(float(fw), (cx + bw * 0.5) * fw))
                 y2 = max(y1, min(float(fh), (cy + bh * 0.5) * fh))
                 boxes_out.append(((x1, y1, x2, y2), float(scores[int(idx)]), int(cids[int(idx)])))
-            return boxes_out, "cpu"
+            used_dev = "cuda:0" if "CUDA" in self.active_provider else "cpu"
+            return boxes_out, used_dev
 
         rgb = frame_bgr[:, :, ::-1]
         pil_img = Image.fromarray(rgb)

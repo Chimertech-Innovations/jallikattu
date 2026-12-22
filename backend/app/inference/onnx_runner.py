@@ -27,16 +27,35 @@ COCO_OBJECT_NAMES: Dict[int, str] = {
 }
 
 
-def create_cpu_ort_session(onnx_path: Path):
-    """Create a tuned CPUExecutionProvider ONNXRuntime session."""
+def create_ort_session(
+    onnx_path: Path,
+    prefer_gpu: bool = True,
+    intra_threads: Optional[int] = None,
+):
+    """Create a tuned ONNXRuntime session using CUDAExecutionProvider when available, else CPU."""
     import onnxruntime as ort
 
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    # 2 intra-op threads match 4-thread speed (~55ms on 320px) while leaving cores free for PyAV decoding
-    so.intra_op_num_threads = min(2, os.cpu_count() or 2)
+    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    so.log_severity_level = 3
+    n_cpu = os.cpu_count() or 4
+    so.intra_op_num_threads = (
+        int(intra_threads) if intra_threads is not None else min(4, max(2, n_cpu // 2))
+    )
     so.inter_op_num_threads = 1
-    return ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+
+    available = ort.get_available_providers()
+    if prefer_gpu and "CUDAExecutionProvider" in available:
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    else:
+        providers = ["CPUExecutionProvider"]
+    return ort.InferenceSession(str(onnx_path), sess_options=so, providers=providers)
+
+
+def create_cpu_ort_session(onnx_path: Path):
+    """Create a tuned CPUExecutionProvider ONNXRuntime session."""
+    return create_ort_session(onnx_path, prefer_gpu=False, intra_threads=min(2, os.cpu_count() or 2))
 
 
 def letterbox_bgr(frame: np.ndarray, imgsz: int) -> Tuple[np.ndarray, float, int, int]:
