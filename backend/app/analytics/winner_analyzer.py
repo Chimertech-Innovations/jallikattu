@@ -191,17 +191,22 @@ def extract_evidence_clip(
     output_clip: Path,
     start_seconds: float,
     end_seconds: float,
-    max_duration_seconds: float = 25.0,
+    min_duration_seconds: float = 10.0,
+    max_duration_seconds: float = 15.0,
     stream_copy: bool = False,
 ) -> Optional[str]:
-    """Extract a short browser-playable H.264 MP4 evidence clip using fast FFmpeg seek."""
+    """Extract a browser-playable 10-15s H.264 MP4 highlight clip using fast FFmpeg seek."""
     ffmpeg_exe = resolve_ffmpeg_executable()
     if not ffmpeg_exe or not source_video.exists():
         return None
 
-    clip_start = max(0.0, round(start_seconds - 1.2, 2))
-    clip_end = max(clip_start + 2.5, round(end_seconds + 1.2, 2))
-    clip_dur = min(float(max_duration_seconds), max(2.5, round(clip_end - clip_start, 2)))
+    # Highlight window: ~4.0s pre-roll + event duration + ~5.5s post-roll, clamped to [10s, 15s]
+    clip_start = max(0.0, round(start_seconds - 4.0, 2))
+    raw_end = round(end_seconds + 5.5, 2)
+    clip_dur = min(
+        float(max_duration_seconds),
+        max(float(min_duration_seconds), round(raw_end - clip_start, 2)),
+    )
 
     output_clip.parent.mkdir(parents=True, exist_ok=True)
     if stream_copy and source_video.suffix.lower() in (".mp4", ".mov"):

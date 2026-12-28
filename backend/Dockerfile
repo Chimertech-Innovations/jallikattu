@@ -16,12 +16,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install CPU-only PyTorch first to keep image size and RAM footprint low on Render
+# Build with --build-arg USE_GPU=true for NVIDIA L4 / T4 CUDA deployment
+ARG USE_GPU=false
+
+# Install PyTorch (CPU by default; CUDA 12.1 when USE_GPU=true)
 RUN pip install --upgrade pip && \
-    pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+    if [ "$USE_GPU" = "true" ]; then \
+        pip install --index-url https://download.pytorch.org/whl/cu121 torch torchvision; \
+    else \
+        pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision; \
+    fi
 
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install -r /app/backend/requirements.txt
+RUN pip install -r /app/backend/requirements.txt && \
+    if [ "$USE_GPU" = "true" ]; then \
+        pip uninstall -y onnxruntime && pip install onnxruntime-gpu>=1.19.0; \
+    fi
 
 COPY backend /app/backend
 # Copy lightweight model config/metadata if present (large >100MB ONNX/PTH weights can be downloaded via startup or mounted disk)

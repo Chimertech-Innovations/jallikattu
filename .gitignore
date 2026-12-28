@@ -34,6 +34,9 @@ models/rtmpose/
 models/rtmpose_handover/
 models/grip_classifier/
 
+# Local archive of unused/old models & debug files
+unwanted_data/
+
 # Env & IDE
 .env
 .vscode/

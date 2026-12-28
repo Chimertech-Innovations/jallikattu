@@ -31,6 +31,7 @@ from app.inference.model_manager import ModelManager
 from app.inference.object_detector import ObjectDetection, ObjectDetector
 from app.inference.pose_detector import PoseDetector, compute_iou, match_pose_to_bbox
 from app.repositories.local_repository import LocalRepository
+from app.services.highlight_publisher import HighlightPublisher
 from app.schemas.models import (
     AnalysisConfiguration,
     FrameDetectionRecord,
@@ -1262,6 +1263,17 @@ class FrameProcessor:
                 all_events,
                 winners=winners_list,
             )
+
+            if not self.cancel_event.is_set():
+                try:
+                    HighlightPublisher().publish_session_highlights(
+                        sid,
+                        all_events,
+                        bulls_list,
+                        report_path=sdir / "reports" / "publish_report.json",
+                    )
+                except Exception as pub_exc:
+                    logger.warning("Session %s auto-publish error: %s", sid, pub_exc)
 
             elapsed = round(time.monotonic() - start_wall, 1)
             final_progress = ProgressState(

@@ -63,6 +63,15 @@ class Settings(BaseSettings):
     DEPTH_MODEL_DIR: Path = PROJECT_ROOT / "models" / "depth_anything_v2"
     GRIP_MODEL_DIR: Path = PROJECT_ROOT / "models" / "grip_classifier"
 
+    # Final combined prediction threshold & auto-publish client settings
+    AUTO_PUBLISH_MIN_CONF: float = 0.60
+    AUTO_PUBLISH_REVIEW_MIN_CONF: float = 0.40
+    PUBLISH_ENDPOINT_URL: str = ""
+    PUBLISH_API_KEY: str = ""
+    PUBLISH_AUTH_HEADER: str = "Authorization"
+    PUBLISH_TIMEOUT_SECONDS: float = 20.0
+    PUBLISH_MAX_RETRIES: int = 3
+
     DEFAULT_DEVICE: Literal["auto", "cpu", "cuda"] = "auto"
     DEFAULT_TRACKER: Literal["bytetrack", "botsort"] = "bytetrack"
     DEFAULT_OBJECT_CONF: float = 0.35
