@@ -1036,6 +1036,7 @@ class InteractionAnalyzer:
             end_seconds=round(pair.last_seconds, 3),
             duration_seconds=dur,
             confidence=avg_conf,
+            frame_confidences=[round(float(c), 3) for c in pair.confidences],
             frame_index=pair.start_frame,
             end_frame_index=pair.last_frame,
             safety_review_flag=pair.safety_flag,

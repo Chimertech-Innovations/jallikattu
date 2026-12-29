@@ -18,6 +18,115 @@ from app.schemas.models import (
     TamerRecord,
     WinnerAnalysisResult,
 )
+from app.services.highlight_publisher import HighlightPublisher
+
+
+def export_threshold_analysis_csv_bytes(
+    session: SessionMetadata,
+    events: List[InteractionEvent],
+) -> bytes:
+    """Export flat event-level CSV for auto-publish threshold & foul analysis per video."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    headers = [
+        "video_id",
+        "video_name",
+        "session_id",
+        "total_frames",
+        "fps",
+        "video_duration_seconds",
+        "event_id",
+        "bull_id",
+        "tamer_id",
+        "anatomical_region",
+        "event_type",
+        "action_label",
+        "wrist",
+        "start_seconds",
+        "end_seconds",
+        "event_duration_seconds",
+        "frame_index",
+        "end_frame_index",
+        "final_confidence",
+        "frame_confidences",
+        "is_confirmed_foul",
+        "event_classification",
+        "safety_review_flag",
+        "safety_reason",
+        "review_status",
+        "publish_decision",
+        "decision_at_0_50",
+        "decision_at_0_60",
+        "decision_at_0_70",
+    ]
+    writer.writerow(headers)
+
+    pub_default = HighlightPublisher()
+    pub_50 = HighlightPublisher(auto_publish_min_conf=0.50)
+    pub_60 = HighlightPublisher(auto_publish_min_conf=0.60)
+    pub_70 = HighlightPublisher(auto_publish_min_conf=0.70)
+
+    if not events:
+        writer.writerow([
+            session.video_id,
+            session.video_name,
+            session.session_id,
+            session.total_frames,
+            session.fps,
+            session.duration_seconds,
+            "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+            False, "no_events_detected", False, "", "", "ignore", "ignore", "ignore", "ignore",
+        ])
+        return buf.getvalue().encode("utf-8")
+
+    for ev in events:
+        is_foul = pub_default.is_foul_event(ev)
+        if is_foul:
+            classification = "confirmed_foul"
+        elif ev.anatomical_region == "bull_hump":
+            classification = "valid_hump_contact"
+        else:
+            classification = "other_interaction"
+
+        dec_default, final_conf = pub_default.evaluate_decision(ev)
+        dec_50, _ = pub_50.evaluate_decision(ev)
+        dec_60, _ = pub_60.evaluate_decision(ev)
+        dec_70, _ = pub_70.evaluate_decision(ev)
+        frame_confs_str = ";".join(f"{c:.3f}" for c in (ev.frame_confidences or []))
+
+        writer.writerow([
+            session.video_id,
+            session.video_name,
+            session.session_id,
+            session.total_frames,
+            session.fps,
+            session.duration_seconds,
+            ev.event_id,
+            ev.bull_id,
+            ev.tamer_id,
+            ev.anatomical_region or "",
+            ev.event_type,
+            ev.action_label or "",
+            ev.wrist,
+            ev.start_seconds,
+            ev.end_seconds if ev.end_seconds is not None else "",
+            ev.duration_seconds if ev.duration_seconds is not None else "",
+            ev.frame_index,
+            ev.end_frame_index if ev.end_frame_index is not None else "",
+            final_conf,
+            frame_confs_str,
+            is_foul,
+            classification,
+            ev.safety_review_flag,
+            ev.safety_reason or "",
+            ev.review_status,
+            dec_default,
+            dec_50,
+            dec_60,
+            dec_70,
+        ])
+
+    return buf.getvalue().encode("utf-8")
 
 
 def build_json_report(

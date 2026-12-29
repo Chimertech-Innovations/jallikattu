@@ -14,6 +14,7 @@ from app.analytics.event_counter import build_charts_payload
 from app.analytics.report_generator import (
     build_json_report,
     export_csv_bytes,
+    export_threshold_analysis_csv_bytes,
     export_xlsx_bytes,
 )
 from app.analytics.winner_analyzer import BullTrajectoryTracker, evaluate_session_winners
@@ -437,6 +438,19 @@ def export_session_csv(session_id: str) -> Response:
         content=data,
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="{session_id}_report.csv"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/threshold-csv")
+def export_session_threshold_csv(session_id: str) -> Response:
+    meta, _summary, _bulls, _tamers, events, _winners = _load_report_inputs(session_id)
+    data = export_threshold_analysis_csv_bytes(meta, events)
+    stem = Path(meta.video_name or session_id).stem.replace('"', "").replace(" ", "_")
+    filename = f"{stem}_{session_id}_analysis.csv"
+    return Response(
+        content=data,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

@@ -315,6 +315,7 @@ class InteractionEvent(BaseModel):
     end_seconds: Optional[float] = None
     duration_seconds: Optional[float] = None
     confidence: Optional[float] = None
+    frame_confidences: List[float] = Field(default_factory=list)
     frame_index: int = 0
     end_frame_index: Optional[int] = None
     safety_review_flag: bool = False

@@ -171,6 +171,8 @@ export const sessionsApi = {
       .patch<WinnerAnalysisResult>(`/sessions/${sessionId}/winners/${bullId}/verify`, payload)
       .then((r) => r.data),
   exportCsvUrl: (sessionId: string) => `${API_BASE}/api/sessions/${sessionId}/export/csv`,
+  exportThresholdCsvUrl: (sessionId: string) =>
+    `${API_BASE}/api/sessions/${sessionId}/export/threshold-csv`,
   exportXlsxUrl: (sessionId: string) => `${API_BASE}/api/sessions/${sessionId}/export/xlsx`,
   exportJsonUrl: (sessionId: string) => `${API_BASE}/api/sessions/${sessionId}/export/json`,
 };

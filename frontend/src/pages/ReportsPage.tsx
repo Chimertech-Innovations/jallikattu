@@ -56,9 +56,14 @@ export function ReportsPage() {
         </div>
 
         <div className="no-print flex flex-wrap gap-2">
+          <a href={sessionsApi.exportThresholdCsvUrl(sessionId)} download>
+            <Button size="sm">
+              <Download className="h-3.5 w-3.5" /> Analysis CSV (Fouls &amp; Thresholds)
+            </Button>
+          </a>
           <a href={sessionsApi.exportCsvUrl(sessionId)} download>
             <Button variant="outline" size="sm">
-              <Download className="h-3.5 w-3.5" /> CSV
+              <Download className="h-3.5 w-3.5" /> Full Summary CSV
             </Button>
           </a>
           <a href={sessionsApi.exportXlsxUrl(sessionId)} download>

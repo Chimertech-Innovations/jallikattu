@@ -57,10 +57,31 @@ class HighlightPublisher:
     def is_configured(self) -> bool:
         return bool(self.endpoint_url)
 
+    @staticmethod
+    def is_foul_event(event: InteractionEvent) -> bool:
+        """Return True if event is a horn/tail/hind-leg foul (strictly excluded from auto-publish)."""
+        if event.anatomical_region in FOUL_REGIONS:
+            return True
+        if event.safety_review_flag and "FOUL" in (event.safety_reason or "").upper():
+            return True
+        return False
+
     def evaluate_decision(self, event: InteractionEvent) -> tuple[str, float]:
-        """Classify a highlight event using the final combined confidence threshold."""
+        """Classify a highlight event using the final combined confidence threshold.
+
+        Per v0.3 spec, fouls (tail/horn/hind-legs) are strictly excluded from auto-publish
+        even when confidence >= auto_publish_min_conf; they are routed to manual_review only.
+        Only valid highlights (e.g. bull_hump holds / valid highlights) may auto-publish.
+        """
         conf = round(float(event.confidence or 0.0), 3)
-        if conf >= self.auto_publish_min_conf:
+        if self.is_foul_event(event):
+            return ("manual_review" if conf >= self.review_min_conf else "ignore"), conf
+        is_valid_highlight = (
+            event.anatomical_region == "bull_hump"
+            or event.event_type == "sustained_apparent_contact"
+            or event.action_label in ("bull_holding", "hump_hold_valid", "highlight")
+        )
+        if is_valid_highlight and conf >= self.auto_publish_min_conf:
             return "auto_publish", conf
         if conf >= self.review_min_conf:
             return "manual_review", conf

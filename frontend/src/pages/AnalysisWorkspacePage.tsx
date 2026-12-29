@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import {
   AlertTriangle,
   Award,
+  Download,
   Film,
   Pause,
   Play,
@@ -332,6 +333,13 @@ export function AnalysisWorkspacePage() {
               <Award className="h-3.5 w-3.5" /> Winner Analysis
             </Button>
           </Link>
+          {meta?.status === "completed" && (
+            <a href={sessionsApi.exportThresholdCsvUrl(sessionId)} download>
+              <Button variant="outline" size="sm">
+                <Download className="h-3.5 w-3.5" /> Download Analysis CSV
+              </Button>
+            </a>
+          )}
           <Link to={`/sessions/${sessionId}/reports`}>
             <Button variant="outline" size="sm">
               Reports
